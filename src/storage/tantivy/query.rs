@@ -3,12 +3,31 @@ use crate::{FileId, RelationKind, Relationship, SymbolId, SymbolKind};
 use std::path::PathBuf;
 use tantivy::{
     TantivyDocument as Document, Term,
-    collector::{Count, TopDocs},
+    collector::{Count, DocSetCollector, TopDocs},
     query::{BooleanQuery, FuzzyTermQuery, Occur, Query, QueryParser, TermQuery},
     schema::{IndexRecordOption, Value},
 };
 
 use super::{DocumentIndex, SearchResult};
+
+/// Stored `relation_kind` text is the `Debug` name of [`RelationKind`].
+fn relation_kind_from_stored(kind: &str) -> Option<RelationKind> {
+    Some(match kind {
+        "Calls" => RelationKind::Calls,
+        "CalledBy" => RelationKind::CalledBy,
+        "Extends" => RelationKind::Extends,
+        "ExtendedBy" => RelationKind::ExtendedBy,
+        "Implements" => RelationKind::Implements,
+        "ImplementedBy" => RelationKind::ImplementedBy,
+        "Uses" => RelationKind::Uses,
+        "UsedBy" => RelationKind::UsedBy,
+        "Defines" => RelationKind::Defines,
+        "DefinedIn" => RelationKind::DefinedIn,
+        "References" => RelationKind::References,
+        "ReferencedBy" => RelationKind::ReferencedBy,
+        _ => return None,
+    })
+}
 
 impl DocumentIndex {
     /// Search returning every match: count-first, then an exact-limit drain.
@@ -483,6 +502,107 @@ impl DocumentIndex {
         Ok(symbols)
     }
 
+    /// Visit every symbol row once. Bulk read for dump surfaces; no
+    /// ordering guarantee.
+    pub fn for_each_symbol<E: From<StorageError>>(
+        &self,
+        mut visit: impl FnMut(crate::Symbol) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "symbol"),
+            IndexRecordOption::Basic,
+        );
+        let addresses = searcher
+            .search(&query, &DocSetCollector)
+            .map_err(StorageError::from)?;
+        for address in addresses {
+            let doc = searcher
+                .doc::<Document>(address)
+                .map_err(StorageError::from)?;
+            visit(self.document_to_symbol(&doc)?)?;
+        }
+        Ok(())
+    }
+
+    /// Visit every file row's stored path once. Uncapped, unlike
+    /// `get_all_indexed_paths`. No ordering guarantee.
+    pub fn for_each_file_path<E: From<StorageError>>(
+        &self,
+        mut visit: impl FnMut(String) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "file_info"),
+            IndexRecordOption::Basic,
+        );
+        let addresses = searcher
+            .search(&query, &DocSetCollector)
+            .map_err(StorageError::from)?;
+        for address in addresses {
+            let doc = searcher
+                .doc::<Document>(address)
+                .map_err(StorageError::from)?;
+            if let Some(path) = doc
+                .get_first(self.schema.file_path)
+                .and_then(|v| v.as_str())
+            {
+                visit(path.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every relationship row once as `(from, to, relationship)` with
+    /// its persisted metadata. Rows with an unknown stored kind are skipped.
+    /// No ordering guarantee.
+    pub fn for_each_relationship<E: From<StorageError>>(
+        &self,
+        mut visit: impl FnMut(SymbolId, SymbolId, Relationship) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "relationship"),
+            IndexRecordOption::Basic,
+        );
+        let addresses = searcher
+            .search(&query, &DocSetCollector)
+            .map_err(StorageError::from)?;
+        for address in addresses {
+            let doc = searcher
+                .doc::<Document>(address)
+                .map_err(StorageError::from)?;
+            let endpoint = |field: tantivy::schema::Field, name: &str| {
+                doc.get_first(field)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|id| SymbolId::new(id as u32))
+                    .ok_or_else(|| StorageError::InvalidFieldValue {
+                        field: name.to_string(),
+                        reason: "not a valid u32".to_string(),
+                    })
+            };
+            let from_id = endpoint(self.schema.from_symbol_id, "from_symbol_id")?;
+            let to_id = endpoint(self.schema.to_symbol_id, "to_symbol_id")?;
+            let Some(kind) = doc
+                .get_first(self.schema.relation_kind)
+                .and_then(|v| v.as_str())
+                .and_then(relation_kind_from_stored)
+            else {
+                continue;
+            };
+            let weight = doc
+                .get_first(self.schema.relation_weight)
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            let mut relationship = Relationship::new(kind).with_weight(weight);
+            if let Some(metadata) = self.metadata_for_relationship_doc(&doc) {
+                relationship = relationship.with_metadata(metadata);
+            }
+            visit(from_id, to_id, relationship)?;
+        }
+        Ok(())
+    }
+
     /// Get all symbols (use with caution on large indexes)
     pub fn get_all_symbols(&self, limit: usize) -> StorageResult<Vec<crate::Symbol>> {
         let searcher = self.reader.searcher();
@@ -912,6 +1032,11 @@ impl DocumentIndex {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 
+            let name = doc
+                .get_first(self.schema.import_name)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
             let is_glob = doc
                 .get_first(self.schema.import_is_glob)
                 .and_then(|v| v.as_u64())
@@ -927,6 +1052,7 @@ impl DocumentIndex {
             imports.push(crate::parsing::Import {
                 path: import_path,
                 alias,
+                name,
                 file_id,
                 is_glob,
                 is_type_only,
@@ -941,77 +1067,11 @@ impl DocumentIndex {
     pub(crate) fn query_relationships(
         &self,
     ) -> StorageResult<Vec<(SymbolId, SymbolId, crate::Relationship)>> {
-        let searcher = self.reader.searcher();
-        let query = TermQuery::new(
-            Term::from_field_text(self.schema.doc_type, "relationship"),
-            IndexRecordOption::Basic,
-        );
-
-        // Use a collector that retrieves all documents
-        let collector = TopDocs::with_limit(1_000_000).order_by_score(); // Adjust limit as needed
-        let top_docs = searcher.search(&query, &collector)?;
-
         let mut relationships = Vec::new();
-        for (_score, doc_address) in top_docs {
-            let doc: Document = searcher.doc(doc_address)?;
-
-            let from_id = doc
-                .get_first(self.schema.from_symbol_id)
-                .and_then(|v| v.as_u64())
-                .and_then(|id| SymbolId::new(id as u32))
-                .ok_or(StorageError::InvalidFieldValue {
-                    field: "from_symbol_id".to_string(),
-                    reason: "not a valid u32".to_string(),
-                })?;
-
-            let to_id = doc
-                .get_first(self.schema.to_symbol_id)
-                .and_then(|v| v.as_u64())
-                .and_then(|id| SymbolId::new(id as u32))
-                .ok_or(StorageError::InvalidFieldValue {
-                    field: "to_symbol_id".to_string(),
-                    reason: "not a valid u32".to_string(),
-                })?;
-
-            let kind_str = doc
-                .get_first(self.schema.relation_kind)
-                .and_then(|v| v.as_str())
-                .ok_or(StorageError::InvalidFieldValue {
-                    field: "relation_kind".to_string(),
-                    reason: "missing from document".to_string(),
-                })?;
-
-            let weight = doc
-                .get_first(self.schema.relation_weight)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0) as f32;
-
-            // Parse RelationKind from string
-            let kind = match kind_str {
-                "Calls" => RelationKind::Calls,
-                "CalledBy" => RelationKind::CalledBy,
-                "Extends" => RelationKind::Extends,
-                "ExtendedBy" => RelationKind::ExtendedBy,
-                "Implements" => RelationKind::Implements,
-                "ImplementedBy" => RelationKind::ImplementedBy,
-                "Uses" => RelationKind::Uses,
-                "UsedBy" => RelationKind::UsedBy,
-                "Defines" => RelationKind::Defines,
-                "DefinedIn" => RelationKind::DefinedIn,
-                "References" => RelationKind::References,
-                "ReferencedBy" => RelationKind::ReferencedBy,
-                _ => continue, // Skip unknown relation kinds
-            };
-
-            let mut relationship = Relationship::new(kind).with_weight(weight);
-
-            if let Some(metadata) = self.metadata_for_relationship_doc(&doc) {
-                relationship = relationship.with_metadata(metadata);
-            }
-
-            relationships.push((from_id, to_id, relationship));
-        }
-
+        self.for_each_relationship::<StorageError>(|from, to, rel| {
+            relationships.push((from, to, rel));
+            Ok(())
+        })?;
         Ok(relationships)
     }
 
@@ -1105,6 +1165,55 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    // The file view feeding dangling-import evidence enumerates every file
+    // row without a limit: the visitor yields all N registrations, and the
+    // cache built from the index equals one built from that enumeration.
+    #[test]
+    fn for_each_file_path_yields_every_file_row_and_feeds_the_cache_view() {
+        use crate::indexing::pipeline::SymbolLookupCache;
+        use std::collections::HashSet;
+
+        let temp_dir = TempDir::new().unwrap();
+        let settings = crate::config::Settings::default();
+        let index = DocumentIndex::new(temp_dir.path(), &settings).unwrap();
+        index.start_batch().unwrap();
+        let stored: HashSet<String> = (1..=25u32)
+            .map(|n| format!("src/dir{}/file{n}.rs", n % 4))
+            .collect();
+        for (n, path) in stored.iter().enumerate() {
+            index
+                .store_file_registration(&FileRegistration {
+                    path: PathBuf::from(path),
+                    file_id: FileId::new(n as u32 + 1).unwrap(),
+                    content_hash: "hash".to_string(),
+                    language_id: LanguageId::new("rust"),
+                    timestamp: 0,
+                    mtime: 0,
+                })
+                .unwrap();
+        }
+        index.commit_batch().unwrap();
+
+        let mut visited: Vec<String> = Vec::new();
+        index
+            .for_each_file_path(|path| -> StorageResult<()> {
+                visited.push(path);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited.len(), stored.len());
+        assert_eq!(visited.iter().cloned().collect::<HashSet<_>>(), stored);
+
+        let from_index = SymbolLookupCache::from_index(&index).unwrap();
+        let from_visit = SymbolLookupCache::with_indexed_files(visited.iter().map(|p| {
+            index
+                .to_portable_file_path(p)
+                .map_or_else(|| PathBuf::from(p), PathBuf::from)
+        }));
+        assert!(from_index.indexed_files().is_some());
+        assert_eq!(from_index.indexed_files(), from_visit.indexed_files());
+    }
 
     #[test]
     fn test_add_and_search_document() {
@@ -2274,6 +2383,7 @@ mod tests {
             // Store external imports (the data we're testing persistence for)
             let import1 = crate::parsing::Import {
                 path: "indicatif::ProgressBar".to_string(),
+                name: None,
                 alias: None,
                 file_id,
                 is_glob: false,
@@ -2283,6 +2393,7 @@ mod tests {
             let import2 = crate::parsing::Import {
                 path: "serde::Serialize".to_string(),
                 alias: Some("SerTrait".to_string()),
+                name: Some("Serialize".to_string()),
                 file_id,
                 is_glob: false,
                 is_type_only: false,
@@ -2313,6 +2424,7 @@ mod tests {
                 .find(|i| i.path == "indicatif::ProgressBar")
                 .unwrap();
             assert_eq!(import1.alias, None);
+            assert_eq!(import1.name, None);
             assert!(!import1.is_glob);
             assert!(!import1.is_type_only);
 
@@ -2322,6 +2434,7 @@ mod tests {
                 .find(|i| i.path == "serde::Serialize")
                 .unwrap();
             assert_eq!(import2.alias.as_deref(), Some("SerTrait"));
+            assert_eq!(import2.name.as_deref(), Some("Serialize"));
             assert!(!import2.is_glob);
             assert!(!import2.is_type_only);
         }
@@ -2352,6 +2465,7 @@ mod tests {
 
         let import = crate::parsing::Import {
             path: "std::collections::HashMap".to_string(),
+            name: None,
             alias: None,
             file_id,
             is_glob: false,
@@ -2659,6 +2773,7 @@ mod tests {
             index
                 .store_import(&crate::parsing::Import {
                     path: format!("dep::module_{i}"),
+                    name: None,
                     alias: None,
                     file_id,
                     is_glob: false,

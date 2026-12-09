@@ -5,6 +5,242 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-11-22
+
+Dependency release: tree-sitter 0.27, Tantivy 0.27, ONNX Runtime 1.31 through fastembed 7.7.1 with embedding sessions kept on the CPU, and reqwest 0.13 for remote embedding. Emission semantics version is unchanged (4) and so is the Tantivy index format; existing indexes keep working without a rebuild.
+
+### Changed
+
+- fastembed `=7.7.1` and ort `=2.0.0-rc.15` (ONNX Runtime 1.31). Embedding sessions request the CPU device policy. ONNX Runtime 1.31 and later select an execution provider automatically and register CoreML on macOS, which re-plans on every sequence length codanna sends. The Homebrew build of 0.17.1 links Homebrew's ONNX Runtime (1.32 when measured) and ran embedding through CoreML; the 0.17.1 release binaries and source builds on its own pins (ONNX Runtime 1.28) did not. Search results on an index embedded by 0.17.1 are unchanged: the same ranking, scores within 1e-6.
+- tree-sitter 0.27.2 (was 0.26.13). The runtime's error recovery changed, so a file the grammar cannot fully parse can yield different symbols. Across eighteen test corpora 16 symbol rows differ, all in three files that contain parse errors under both versions. In one of them, a Kotlin file where an anonymous object delegates to a call and has a body (`object : T by f() { ... }`), the enclosing class and one field are no longer indexed and six methods index as functions. No difference was found in files that parse without errors. Rows change as files are re-indexed, or at once with `codanna index --force`.
+- Grammar crates: tree-sitter-php 0.25.2, tree-sitter-c-sharp 0.24.0, tree-sitter-clojure-orchard 0.2.9. Parser output on the test fixtures is unchanged.
+- Remote embedding client on reqwest 0.13.5 (rustls with the ring provider). Certificate trust is the operating system's store plus bundled roots; it was bundled roots only.
+- Building from source needs Rust 1.95 (was 1.85), set by sysinfo 0.40 and parking_lot 0.13.
+- The Linux release binary is built on the pinned `ubuntu-24.04` runner instead of `ubuntu-latest`.
+- Tantivy 0.27.0, rmcp 3.11.0, tokio 1.54.1, sysinfo 0.40.4, comfy-table 8.0.1, dirs 7.0.0, parking_lot 0.13.0, axum-server 0.9.2, notify 8.2.2, and patch bumps across the rest of the manifest.
+
+### Fixed
+
+- A `.codanna/settings.toml` that fails to parse is an error: every command except `init` exits 6 and names `codanna init --force`. Before, the command ran on default settings. A `--config <path>` that fails to load also exits 6.
+- `install.sh` on an Intel Mac names 0.17.0 as the last release for that platform and prints the command that installs it.
+
+### Removed
+
+- Cargo features `tower-http` and `rustls`. `tower-http` was an unused optional dependency; `rustls` is now a required dependency. `http-server` and `https-server` build the same servers as before.
+
+## [0.17.1] - 2026-10-11
+
+Dependency release: local embedding runs on ONNX Runtime 1.28 through fastembed 7.1.1, OpenSSL leaves the dependency graph on every platform, and the lockfile moves past the open advisories in the HTTP stack. No index or emission change; existing indexes keep working without a rebuild.
+
+### Changed
+
+- fastembed `=7.1.1` and ort `=2.0.0-rc.13` (ONNX Runtime 1.28). The thread cap from 0.17.0 now also applies per session: when the shared pool cannot be committed, each session runs `embedding_threads` intra-op threads with spin-waiting off instead of every CPU.
+- Every network path uses rustls: model downloads, the ONNX Runtime binary download at build time, and remote embedding. `openssl-sys` is absent from the dependency graph; building from source no longer needs `libssl-dev`.
+- Lockfile refreshed within semver: h2 0.4.20, quinn-proto 0.11.19, rustls-webpki 0.103.15 (past RUSTSEC-2026-0258, RUSTSEC-2026-0185, RUSTSEC-2026-0049 and their siblings), rmcp 3.5.1, tantivy 0.26.2, tokenizers 0.23.2.
+- Linux floor for `cargo install`: glibc 2.38+ and libstdc++ from GCC 13+, set by the prebuilt ONNX Runtime binaries (Ubuntu 24.04, Debian 13, Fedora 39 and later). The release binaries are built on Ubuntu 24.04 (glibc 2.39). README states both.
+- Search results on an index embedded by 0.17.0 or earlier are unchanged: the same ranking, scores within 1e-6. Indexing with semantic search uses about 40 percent less CPU on the reference machine than 0.17.0.
+
+### Added
+
+- `contributing/scripts/brew-formula-check.sh`: runs the homebrew-core formula through Homebrew's CI shape (`brew style`, from-source install with the fetch hook and `cargo install --offline`, `brew test`, `brew audit --strict`) in the `ghcr.io/homebrew/brew` image before a pull request.
+
+### Removed
+
+- macOS x86_64 (Intel) release binaries and the cargo-binstall override for that target. ONNX Runtime 1.28 has no Intel macOS build, in Microsoft's releases or in the ort crate's prebuilt binaries, so neither the release binary nor `cargo install` can target it. Release binaries are Apple Silicon only; 0.17.0 is the last release for Intel Macs.
+- The `brew-update.yml` workflow and the tap `bartolli/homebrew-codanna`. Homebrew installs come from homebrew-core (`brew install codanna`).
+
+## [0.17.0] - 2026-10-11
+
+Watcher, indexing-pipeline, resolution, and local-embedding fixes from the contributor PR batch and reported issues. Emission semantics version 4: existing indexes are rebuilt once (see the note at the end of this section).
+
+### Changed
+
+- `semantic_search.embedding_threads` also sizes one process-wide ONNX Runtime thread pool shared by every local embedding session: about `2N-1` busy threads at peak, clamped to `1..=logical CPUs`, fixed at the first embedding in a process. Before, each of the N sessions ran its own pool sized to every logical CPU with spin-waiting on, so a reindex kept `N x CPUs` threads busy whatever `indexing.parallelism` said. Embedding batches are length-sorted and 8 texts per call (was 64, unsorted) in symbol indexing and in the document store, which bounds the ONNX arena by the batch instead of the corpus mix. Embeddings and search scores are unchanged. (GH #138)
+- TypeScript and JavaScript `import { member as local }` records the imported member name; calls through the alias resolve to the member. Emission semantics version 4.
+- macOS watcher: each handler root registers one recursive FSEvents watch, once per process, instead of one watch per directory; FSEvents stopped delivering events above 4,096 registered paths. Other platforms keep one non-recursive watch per directory, registered in one batch per site.
+
+### Fixed
+
+- TypeScript and JavaScript relative imports whose target file is absent from the index are negative evidence: a name imported through such a path no longer resolves by name to an unrelated symbol, including symbols in other languages. Files governed by a tsconfig or jsconfig with `moduleSuffixes` or `rootDirs` are exempt.
+- The resolution cache loaded at most 1,000,000 symbols; larger indexes lost cross-file edges. Every symbol loads. (PR #125)
+- A watch event for an unchanged file rewrote the semantic snapshot and sent a notification; the cached result is preserved. (PR #137)
+- Vector payload writes are buffered; one write syscall per `f32` before. (PR #131)
+- Watcher event delivery never blocks the FSEvents thread; a full channel could wedge the watcher and keep a stdio server from exiting.
+- `serve --watch`: a settings reload watches the roots it adds and records them in index metadata, so the next command does not re-index them (GH #129); hot reload holds the facade write guard across the load, so a commit cannot land between the load and the swap.
+- `codanna index` beside a busy index writer fails with the error instead of reporting success with zero relationships; the watcher reports the affected roots and the heal.
+- A failed relationship store or commit in Phase 2 is an error and nothing from that batch is reported written. Phase 2 releases the Tantivy writer when it returns; a reindex that resolved only definitions used to hold the lockfile, and `codanna index` beside `serve --watch` failed with `LockBusy`.
+
+### Added
+
+- `contributing/scripts/resource-profile.py`: wall, CPU, peak RSS, and running-thread profile of one `codanna index` run in a fresh workspace.
+
+Indexes written by 0.16.0 or earlier carry emission version 3. Every command except `codanna index` refuses them with exit code 7 and the rebuild instruction; an MCP server started on one serves no tools and names the rebuild. Run `codanna index` once per workspace: it rebuilds from scratch, and workspaces with semantic search enabled re-embed.
+
+## [0.16.0] - 2026-08-29
+
+Receiver-typed call resolution reaches seven more languages: local and parameter declarations now supply receiver types for PHP, Java, Kotlin, Go, Swift, GDScript, and C#. Index format and emission semantics are unchanged (v3); receiver bindings are resolved in memory and never persisted.
+
+### Added
+
+- Variable-binding channels (`find_variable_types` / `extract_parameter_type`) for PHP (typed and promoted parameters, constructor-assigned locals, typed properties), Java (local declarations, `var` with constructor initializer), Kotlin (annotated properties and parameters), Go (composite literals, `var` declarations, `&T{}`), Swift (annotation- and initializer-typed `let`/`var`, labeled and `inout` parameters, `Type.init`), GDScript (`var x: Type`, `X.new()` on `=` and `:=`, typed parameters), and C# (parameters with `ref`/`out`/`in`, generics reduced to the base identifier, nullable and qualified types). Member calls on receivers bound by these declarations now resolve; factory-call initializers (`makeThing()`, `NewT()`) stay unbound by design.
+- `resolution_precision` example: per-edge precision verdicts (class-match / inherited / implementor / mismatch) for receiver-typed call edges against corpus source, with tree-sitter extraction for PHP, Java, Kotlin, Go, and Swift alongside the original JS-family heuristics.
+
+### Fixed
+
+- A resolution tier that rejected its own candidate ended resolution for that call; rejected picks now fall through to the typed-receiver arm.
+- PHP binding names carry the `$` sigil, matching the receiver form on call rows; the join between the two previously dropped every PHP variable receiver.
+- C# annotation-typed locals bound raw type text (`List<Item>`, `Session?`, `Foo.Bar`) that could never match a member's class; both capture arms now reduce to the same base-identifier form.
+
+Indexes built at 0.15.0 or earlier lack the new receiver-typed edges until one `codanna index --force` with this version; incremental re-index adopts them per file as files change.
+
+## [0.15.0] - 2026-08-28
+
+Fixes Rust call resolution for module-anchored qualified calls and updates the bundled Claude Code plugin skills and README demos. Index format and emission semantics are unchanged (v3).
+
+### Fixed
+
+- Rust free-function calls qualified with `crate::`, `super::`, or `self::` resolve on the static-call path. The anchor resolves against the calling file's module identity; a candidate matches in the resolved module or a segment-aware descendant (definitions re-exported one level down, as in the six-file parser layout). Multiple surviving candidates pass through the existing disambiguation gate; unresolvable anchors fail closed. These calls previously resolved to nothing, so `crate::`-style call edges were missing from call graphs.
+
+### Added
+
+- Demo recordings: committed scenes under `contributing/demos/` regenerate the README's animated loops; the README embeds them by absolute raw URLs so surfaces that ship the README without the repository (crates.io) render them.
+
+### Changed
+
+- codanna-toolset 0.18.0: the graph skill's disc renderer builds on vault-graph 1.8.0; detail-panel signature blocks are syntax-highlighted via vendored highlight.js themes (dark and light); disc relation rows carry the same-name qualifier shared with the x-ray skill; both skills share the detail-panel mechanics.
+- The crates.io package additionally excludes `assets/` (demo media).
+
+Indexes built at 0.14.0 or earlier under-report module-anchored call edges until one `codanna index --force` with this version. This is separate from v0.14.0's multi-root adoption note, which covered cross-root edges.
+
+## [0.14.0] - 2026-08-25
+
+Adds `codanna dump` for bulk graph export and fixes silent cross-root edge loss in multi-root workspaces. Index format and emission semantics are unchanged (v3); single-root indexes need no rebuild.
+
+### Added
+
+- `codanna dump` streams the whole index as JSON Lines in the envelope's streaming mode: a `begin` envelope, one `result` envelope per symbol and per relationship, and a terminal `summary` envelope with totals and index provenance (emission version, builder commit). Row ordering is unspecified. Design discussion in #119.
+- `codanna dump` filters: `--symbols` / `--edges` select row types; `--relation <kind>` keeps one relationship kind (`calls`, `defines`, `uses`, `implements`, `extends`); `--kind <kind>` keeps one symbol kind. Unknown values are rejected before any line is written (exit `2`); a stale index refuses with exit `7`.
+- Claude Code plugin marketplace served from the repository: `/plugin marketplace add bartolli/codanna` installs `codanna-toolset@codanna` (codebase graph and x-ray skills built on `codanna dump`).
+
+### Fixed
+
+- Multi-root workspaces (more than one `codanna add-dir` root) silently dropped cross-root call edges: resolution ran once per root against only that root's symbols, so edges such as `tests/` into `src/` survived only under one registration order and were lost on `codanna index --force`, on reversed `add-dir` order, and when a newly added directory was indexed by the startup sync or a running server. Resolution now runs once after every root has been walked, seeded from the persisted index, on every lane: `codanna index`, `codanna index --force`, startup config sync, watcher batch sync, and the MCP reindex tool. Reported with an eight-configuration repro by @mmeyer (#121).
+
+### Changed
+
+- The crates.io package excludes `agents/` and `.claude-plugin/` (Claude Code marketplace payloads; not part of the library or binary).
+
+Multi-root indexes built by earlier versions under-report cross-root edges until one `codanna index --force` with this version.
+
+## [0.13.3] - 2026-08-21
+
+Index-maintenance patch release. Segment merges that Tantivy schedules on each commit now complete before the index writer is released; previously the writer closed first and cancelled them, so every commit left one more segment behind and a long-running `serve --watch` grew without bound in segments, open files, disk, and memory. Batch incremental indexing also closes a one-second change-detection gap. Index format, emission semantics, and settings are unchanged; no rebuild is required.
+
+An index built by an earlier version compacts on its first commit after upgrading: one merge of the accumulated segments. On a long-served large index that single commit can take seconds, during which queries wait; no `codanna index --force` is needed.
+
+### Fixed
+
+- Committing a batch waits for the merges the commit scheduled, then reloads the reader over the merged segments. The segment count under repeated commits stays within the merge policy's level width instead of growing by one per commit; every index compacts, including full builds. Contributed by @aniravi24 (#120).
+- Batch incremental indexing (`codanna index` over registered roots, watcher batch sync) detects a file rewritten within the same second as its indexed version. The modification-time fast path applies only to files whose modification time is older than the current second; per-file watcher events were unaffected.
+
+### Changed
+
+- `codanna --version` and `-V` append the build commit: `codanna 0.13.3 (e7dbb76)`, with a `-dirty` suffix when built from a modified tree. Binaries built without a `.git` directory (brew source builds, crates.io installs) print the bare version.
+- Dependencies: clap 4.6.6, ignore 0.4.33, rmcp 3.1.4, tree-sitter 0.26.12, thiserror 2.0.20, rcgen 0.14.9, async-trait 0.1.92, testcontainers 0.28.0.
+
+## [0.13.2] - 2026-08-04
+
+Windows path-handling and resolution-correctness patch release. Module identity, stored-path emission, notification URIs, and rendered paths now use one path-component contract on every platform, closing the 0.13.1 known limitation "on Windows, path handling degrades symbol resolution": the Windows test suite runs the same ten targets as Linux and macOS with zero failures. Two resolver fixes restore relationships that earlier binaries never recorded. Index format, emission semantics, and settings are unchanged; no automatic rebuild.
+
+The resolver fixes apply when files are indexed: an index built by an earlier binary under-reports the affected relationships until the referencing files are re-indexed. `codanna index --force` heals the whole index at once.
+
+### Fixed
+
+- Indexing a project from outside its directory resolves the same relationships as indexing from inside it. Module identity now comes from the parse; it was previously re-derived against the invoking directory, which silently unbound cross-file imports for out-of-tree runs.
+- Relative imports between files with dots in their stems (bundled or generated artifacts such as `three.core.js`) resolve by file identity. These imports previously never bound: the dot was indistinguishable from a module separator in the text-based derivation.
+- Module paths derive from path components on every platform. On Windows, the previous text-based derivation produced module identities that matched nothing, which starved import resolution.
+- Relative file paths in tool results, CLI output, and resource-update notifications carry `/` separators on every platform; notification URIs byte-match subscription URIs on Windows.
+- Absolute paths in CLI output, MCP diagnostics, logs, and error messages render without the Windows verbatim prefix (`\\?\C:\...` renders as `C:\...`). Stored index data is unchanged.
+- `codanna index --force` validates its rebuild sources before clearing the index. A nonexistent path argument, or a configuration whose indexed paths no longer exist, refuses with exit 1 and leaves the index untouched; both cases previously cleared the index and rebuilt nothing.
+
+### Known Limitations
+
+- A symbol moved between two files that are both edited in one change set can lose its callers' relationships until those callers are next re-indexed; under-report only, heals on edit or `codanna index --force`.
+- In large bundled-JavaScript codebases, a rename wave can drop a small number of relationships that a fresh re-index restores; under-report only.
+- Windows testing covers in-tree indexing (the project indexed from its own directory); out-of-tree indexing on Windows is untested.
+
+## [0.13.1] - 2026-08-02
+
+Incremental-refactor and watcher-notification patch release. Renames, renames combined with edits, and deletions now converge the incremental index to the same relationship set as a fresh index: files that reference a moved or deleted target are re-analyzed in the same run, so each relationship follows the current source evidence. Applies across batch indexing, `serve --watch`, and `mcp <TOOL> --watch`. Resource subscribers receive list-change notifications when watched files are created and one list-change notification when they are deleted. Index format, emission semantics, and settings are unchanged; no automatic rebuild.
+
+If an earlier version processed a rename or deletion, relationships already lost from that index restore on the next edit of the referencing files, or all at once with `codanna index --force`.
+
+### Fixed
+
+- Byte-identical file and directory renames preserve inbound relationships; incremental discovery pairs deleted and new paths by content hash when the pairing is unique in both directions.
+- Files referencing a renamed, edited-and-renamed, or deleted target are re-analyzed in the same incremental run. A relationship survives only where the referencing file's imports and calls still support it: a rename plus content edit recovers the relationships its callers' evidence supports, and a stale import that still names the old path no longer retains its relationship.
+- `serve --watch` settles removal waves through the shared incremental lane. Directory events route by disk truth, so a directory rename reported as modify events with no per-file events still converges; genuine directory deletion still removes the subtree.
+- Watched file creation emits `notifications/resources/list_changed`; modification of a known file remains a URI-filtered `notifications/resources/updated`. Deleting a watched file emits one list-change notification, including when the file was created during the same watch session.
+- `serve --watch` no longer livelocks on Linux. inotify reports an open event for every directory read, including the watcher's own catch-up walks, so each walk triggered the next; the storm also starved the debounced-change drain, silencing reindexing and notifications. Access-class events are now ignored (they observe state, never change it), and the drain runs on a fixed cadence that sustained event streams cannot defer. The test suite now runs on Linux ahead of every release.
+
+### Known Limitations
+
+- A symbol moved between two files that are both edited in one change set can lose its callers' relationships until those callers are next re-indexed; under-report only, heals on edit or `codanna index --force`.
+- Re-indexing after a rename or deletion re-analyzes every file that referenced the target; incremental latency scales with the number of referencing files.
+- On Windows, path handling degrades symbol resolution: some relationships that resolve on Linux and macOS are under-reported. Windows now runs in the test pipeline as a non-blocking witness; fixes are tracked for a later release.
+- A delete followed by recreation inside one debounce-and-refresh window can omit the recreation's second list-change notification.
+
+## [0.13.0] - 2026-08-01
+
+MCP 2026-07-28 migration release. All transports serve the new generation — the spec revision that removes protocol-level sessions and the `initialize` handshake — alongside the legacy generation through its deprecation window: dispatch is per-session on stdio, per-request on HTTP/HTTPS. Index format, emission semantics, and settings are unchanged; no rebuild.
+
+### Added
+
+- MCP 2026-07-28 stateless generation on stdio, HTTP, and HTTPS (rmcp 3.1.0): `server/discover` answered as the required RPC and stdio back-compat probe; HTTP requests with 2026-07-28 `_meta` are served per-request without minting a session (`MCP-Protocol-Version` header required; `Mcp-Name` header required on name-bearing methods); tool results carry `resultType: "complete"` on the stateless wire and omit it for legacy peers per spec.
+- `subscriptions/listen`: stateless clients opt in to resource-change notifications with per-category and per-URI filters; notifications are tagged with the subscription id. Sessions without opt-in receive nothing unsolicited.
+- Tool and prompt list results carry the cache contract: `ttlMs` 3600000, `cacheScope` "private" (the stale server serves `ttlMs` 0).
+- Protocol conformance matrix instrument for contributors: `contributing/scripts/mcp-conformance-matrix.sh` runs the release binary across {stdio, http} x {legacy, stateless} x {fresh, stale index} plus TLS and probe-death cells in scratch workspaces.
+
+### Changed
+
+- `codanna mcp-test` connects Discover-only (2026-07-28). Against a server that dies on the probe — every shipped release up to 0.12.0 — it fails with a diagnostic naming the probe death instead of a raw connection error; the legacy `initialize` fallback is removed because no shipped server survives the probe to trigger it.
+
+### Fixed
+
+- Stdio serve no longer dies on a pre-handshake `server/discover` probe: the probe is answered with a full discover result on both the live and the stale-index server. Previously any 2026-07-28 client's first contact killed the process before serving anyone. Reported with a working fix by Vinicios Lugli (#117); both fixes carry co-author credit.
+- A fresh, never-indexed workspace serves all tools on every `serve` start: the emission gate reads only real indexes (`index.meta` present). Previously the skeleton directory that serve itself created on first start was refused as stale on the second start — zero tools, permanently, for any directory resolving to a shared unindexed `.codanna`.
+- Multiple serve processes watching one workspace: the losing watcher of the Tantivy writer logs the hot-reload convergence path at info instead of an error per edit burst, and semantic search saves stage in per-save directories — concurrent savers (a second serve, `codanna index` under a live serve) could previously destroy each other's in-flight save or promote a partially written vector file.
+
+### Removed
+
+- The `notifications/codanna/*` custom wire notifications (file-reindexed, file-created, file-deleted, index-reloaded). No wire consumer existed; standard MCP notifications carry the watch lane on both protocol generations.
+
+## [0.12.0] - 2026-07-26
+
+Pick-discipline and lane-parity release. Every bare-name resolution pick is evidence-gated: import bindings resolve exact-first then exactly-one at every surface, member picks require containment or kind evidence, and candidate order never decides an edge — insertion-order dependence is gone. Incremental re-indexing keeps the edges pointing into a changed file: cleanup captures inbound edges and rebinds them to the replacement symbols by containing type, then peer ordinal, then line, so re-indexing a file no longer sheds its callers' edges (previously up to 8.8% of a corpus call graph after two file touches). `serve --watch` indexes newly created files and directories.
+
+### Breaking Changes
+
+- Emission-semantics version 3 (was 1): indexes built by earlier binaries refuse before any tool runs — read commands exit `7` with the heal command; `codanna index` rebuilds from scratch automatically with a message. One rebuild per workspace crosses the gap.
+- `indexing.ignore_patterns` setting removed. No code path ever consumed it; exclusion is `.gitignore` + `.codannaignore` (gitignore syntax, per-directory chains), honored identically by batch indexing and the watcher. Settings files still carrying the key load clean.
+- `module_path` round-trips absent-vs-empty faithfully: a symbol without module identity persists the field absent instead of `""`. JSON consumers treating the empty string as the no-module sentinel must read absence; Java rows are the main visible surface.
+- Resolved-relationship counts drop where the new gates refuse unevidenced picks: ktor 22132 -> 20451 composed (-7.6%), MediatR 267 -> 139 (-48%), three.js -892 in the import-binding class. Stratified source reads of the dropped masses: the three.js src-side sample is 20/20 wrong cross-bundle picks; the ktor sample is 4/20 wrong (stdlib and cross-module captures) and 16/20 correct-by-luck single-candidate picks the resolver could not evidence. Dropped recall returns through evidence supply (receiver inference), not through restored guessing.
+
+### Added
+
+- Self-form and bare calls in a class body resolve to inherited members, and self-form calls resolve to cross-file members of the same type (split definitions), extending the class-membership evidence channel.
+- `builder_commit` in `index.meta` and `get_index_info --json`: the commit the building binary was compiled from, suffixed `-dirty` when built from a modified tree. Descriptive only; absent for tarball builds and indexes written before the stamp existed.
+
+### Fixed
+
+- Incremental re-index preserves cross-file edges into the changed files across all three entry points (`codanna index`, `serve --watch`, `mcp <tool> --watch`), including under range-shifting edits. Indexes built by earlier versions heal the accumulated loss at the forced rebuild. File renames are outside this guarantee: a renamed file's inbound edges still drop until a force re-index.
+- `serve --watch` indexes created files and directories: registered roots are watched directly, a directory created under one extends the watch set to its traversable subtree with catch-up, and eligibility is decided by the batch walker itself, so `.gitignore`/`.codannaignore` bind identically on both lanes. Previously a file created during a watch session stayed out of the index until a manual re-index.
+- Recorded workspace paths load canonicalized: a symlink component in a hand-edited or copied `settings.toml` no longer disables the workspace-root module-path tier or forks single-file re-index identity from the batch lane.
+- PHP enum declarations are containers with class evidence and enum cases are `Constant` members; calls resolve through enum receivers.
+- `self` in Python nested defs binds to the lexical enclosing method's class, recovering calls the 0.11.1 veto refused.
+- Defines cards count members of every kind, not methods only.
+- `codanna index` on an already-registered path reports registration state instead of a claim about index contents.
+
 ## [0.11.1] - 2026-07-24
 
 ### Fixed

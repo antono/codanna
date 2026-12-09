@@ -2,9 +2,10 @@
 
 use super::stages::{CleanupStage, CollectStage, DiscoverStage, IndexStage, ReadStage};
 use super::{
-    CleanupStats, EmbedOptions, FileSource, IncrementalStats, ParseStage, Phase1Options,
-    Phase2Stats, Pipeline, PipelineError, PipelineResult, ProgressSink, SingleFileStats,
-    SymbolLookupCache, SyncStats, init_parser_cache,
+    CleanupStats, DiscoverResult, EmbedOptions, FileBarriers, FileBindings, FileSource,
+    IncrementalStats, ParseStage, Phase1Options, Phase2Stats, Pipeline, PipelineError,
+    PipelineResult, ProgressSink, SingleFileStats, SymbolLookupCache, SyncStats,
+    UnresolvedRelationship, init_parser_cache,
 };
 use crate::FileId;
 use crate::indexing::IndexStats;
@@ -15,7 +16,80 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Phase 1 outputs accumulated across sequential root walks so Phase 2
+/// runs once over the union. Per-root resolution loses cross-root edges:
+/// a root's imports can only bind after every root's symbols are
+/// committed, so the candidate table must be seeded from the persisted
+/// index after the last walk.
+#[derive(Default)]
+pub struct PendingResolution {
+    unresolved: Vec<UnresolvedRelationship>,
+    variable_bindings: FileBindings,
+    this_barriers: FileBarriers,
+    captured_inbound: Vec<super::stages::cleanup::CapturedInboundEdge>,
+    /// True once any deferred run reached its indexing tail; an
+    /// all-cached sequence never ran cleanup or Phase 1, so resolution
+    /// and embedding persistence are skipped entirely (matches the
+    /// pre-deferral early-return).
+    ran: bool,
+}
+
 impl Pipeline {
+    /// Add the unique caller files of this run's relocated and deleted
+    /// targets to the modified set, so their edges are re-derived by
+    /// parse and resolution rather than preserved by rebind or lost
+    /// with the target. Deleted targets invalidate unconditionally:
+    /// even without a replacement file, the fresh oracle can re-resolve
+    /// a caller's evidence to an alternative referent once the primary
+    /// is gone; caller resolution selects a destination only when
+    /// source evidence supports one. Runs BEFORE cleanup: collection
+    /// reads the inbound-edge rows cleanup deletes. Membership in the
+    /// modified set also excludes these files from relocation capture
+    /// and routes them through the reindex capture lane, which
+    /// preserves edges pointing INTO them -- invalidation is one hop,
+    /// not a reverse-dependency closure.
+    fn invalidate_target_callers(
+        index: &DocumentIndex,
+        discover: &mut DiscoverResult,
+    ) -> PipelineResult<usize> {
+        if discover.renamed_files.is_empty() && discover.deleted_files.is_empty() {
+            return Ok(0);
+        }
+        let mut in_run: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        in_run.extend(discover.new_files.iter().cloned());
+        in_run.extend(discover.modified_files.iter().cloned());
+        in_run.extend(discover.deleted_files.iter().cloned());
+        for (old, new) in &discover.renamed_files {
+            in_run.insert(old.clone());
+            in_run.insert(new.clone());
+        }
+        let mut target_paths: Vec<PathBuf> = discover
+            .renamed_files
+            .iter()
+            .map(|(old, _)| old.clone())
+            .collect();
+        target_paths.extend(discover.deleted_files.iter().cloned());
+        let callers = super::stages::cleanup::inbound_caller_files(index, &target_paths, &in_run)?;
+        let count = callers.len();
+        tracing::debug!(
+            target: "pipeline",
+            "caller invalidation: renamed={} deleted={} new={} modified={} targets={} -> invalidated={count}",
+            discover.renamed_files.len(),
+            discover.deleted_files.len(),
+            discover.new_files.len(),
+            discover.modified_files.len(),
+            target_paths.len(),
+        );
+        if count > 0 {
+            tracing::info!(
+                target: "pipeline",
+                "Relocation invalidated {count} caller file(s) for re-resolution"
+            );
+            discover.modified_files.extend(callers);
+        }
+        Ok(count)
+    }
+
     /// Index a single file (for watcher reindex events).
     ///
     /// [PIPELINE API] Optimized path for single-file re-indexing when a file changes.
@@ -77,6 +151,9 @@ impl Pipeline {
 
         // Check if file already exists by querying Tantivy
         let mut existing_changed = false;
+        let mut captured_inbound: Vec<
+            crate::indexing::pipeline::stages::cleanup::CapturedInboundEdge,
+        > = Vec::new();
         if let Ok(Some((existing_file_id, existing_hash, _mtime))) = index.get_file_info(path_str) {
             if existing_hash == content_hash {
                 // File hasn't changed, skip re-indexing
@@ -110,7 +187,12 @@ impl Pipeline {
                 CleanupStage::new(Arc::clone(&index), &semantic_path)
             };
 
-            cleanup_stage.cleanup_files(&[normalized_path.to_path_buf()])?;
+            // Capture the edges pointing into this file before its rows go:
+            // the re-index below re-derives only this file's OWN outgoing
+            // edges, so inbound edges owned by unchanged files would be lost.
+            let (_, captured) =
+                cleanup_stage.cleanup_files_for_reindex(&[normalized_path.to_path_buf()])?;
+            captured_inbound = captured;
 
             // Commit cleanup changes before re-indexing
             index.commit_batch()?;
@@ -161,6 +243,18 @@ impl Pipeline {
 
         // Commit the batch
         index.commit_batch()?;
+
+        // Replacements are visible now, so the captured edges can find their
+        // new targets. Runs after the commit because the rebind looks the
+        // targets up through the searcher.
+        if !captured_inbound.is_empty() {
+            let rebind_stage = if let Some(ref sem) = semantic {
+                CleanupStage::new(Arc::clone(&index), &semantic_path).with_semantic(Arc::clone(sem))
+            } else {
+                CleanupStage::new(Arc::clone(&index), &semantic_path)
+            };
+            rebind_stage.rebind_inbound_edges(&captured_inbound)?;
+        }
 
         // Generate embeddings for symbols with doc_comments
         if let (Some(pool), Some(sem)) = (&embedding_pool, &semantic) {
@@ -263,13 +357,41 @@ impl Pipeline {
         show_progress: bool,
         total_files: usize,
     ) -> PipelineResult<IncrementalStats> {
+        let mut pending = PendingResolution::default();
+        let mut stats = self.index_incremental_deferred(
+            root,
+            Arc::clone(&index),
+            semantic.clone(),
+            embedding_pool,
+            force,
+            show_progress,
+            total_files,
+            &mut pending,
+        )?;
+        stats.phase2_stats = self.resolve_pending(&pending, index, semantic, show_progress)?;
+        Ok(stats)
+    }
+
+    /// Run discovery, cleanup, and Phase 1 for one root, deferring
+    /// resolution: outputs accumulate into `pending` for a later
+    /// `resolve_pending` call. Multi-root flows call this per root so
+    /// Phase 2 sees every root's symbols; `phase2_stats` in the returned
+    /// stats is empty by construction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_incremental_deferred(
+        &self,
+        root: &Path,
+        index: Arc<DocumentIndex>,
+        semantic: Option<Arc<Mutex<SimpleSemanticSearch>>>,
+        embedding_pool: Option<Arc<crate::semantic::EmbeddingBackend>>,
+        force: bool,
+        show_progress: bool,
+        total_files: usize,
+        pending: &mut PendingResolution,
+    ) -> PipelineResult<IncrementalStats> {
         use crate::io::status_line::{
             ProgressBar, ProgressBarOptions, ProgressBarStyle, StatusLine,
         };
-
-        if !show_progress {
-            return self.index_incremental(root, index, semantic, embedding_pool, force);
-        }
 
         let start = Instant::now();
         let semantic_path = self.settings.index_path.join("semantic");
@@ -285,10 +407,10 @@ impl Pipeline {
             unresolved,
             variable_bindings,
             this_barriers,
-            symbol_cache,
             cleanup_stats,
             deleted_symbols,
             discover_counts,
+            captured_inbound,
         ) = if force {
             // Force mode: use DualProgressBar for semantic+embedding, else single bar
             let has_embedding = semantic.is_some() && embedding_pool.is_some();
@@ -296,21 +418,27 @@ impl Pipeline {
             if has_embedding {
                 // Dual progress: EMBED and INDEX running in parallel
                 // Estimate embedding candidates = total_files (actual will vary based on symbols per file)
-                let dual_bar = Arc::new(DualProgressBar::new(
-                    "EMBED",
-                    total_files as u64, // Estimated embedding candidates
-                    "embedded",
-                    "INDEX",
-                    total_files as u64,
-                    "files",
-                ));
-                let dual_status = StatusLine::new(Arc::clone(&dual_bar));
+                let dual_bar = show_progress.then(|| {
+                    Arc::new(DualProgressBar::new(
+                        "EMBED",
+                        total_files as u64, // Estimated embedding candidates
+                        "embedded",
+                        "INDEX",
+                        total_files as u64,
+                        "files",
+                    ))
+                });
+                let dual_status = dual_bar
+                    .as_ref()
+                    .map(|bar| StatusLine::new(Arc::clone(bar)));
 
-                let (stats, unresolved, bindings, barriers, cache, metrics) = self.run_phase1(
+                let (stats, unresolved, bindings, barriers, _cache, metrics) = self.run_phase1(
                     FileSource::Walk(root.to_path_buf()),
                     Arc::clone(&index),
                     Phase1Options {
-                        progress: ProgressSink::Dual(dual_bar.clone()),
+                        progress: dual_bar
+                            .clone()
+                            .map_or(ProgressSink::Silent, ProgressSink::Dual),
                         embed: Some(EmbedOptions {
                             pool: embedding_pool
                                 .clone()
@@ -329,7 +457,9 @@ impl Pipeline {
                 if let Some(m) = metrics {
                     m.log();
                 }
-                eprintln!("{dual_bar}");
+                if let Some(bar) = dual_bar {
+                    eprintln!("{bar}");
+                }
 
                 let files_indexed = stats.files_indexed;
                 (
@@ -337,30 +467,36 @@ impl Pipeline {
                     unresolved,
                     bindings,
                     barriers,
-                    cache,
                     CleanupStats::default(),
                     0,
-                    (files_indexed, 0, 0),
+                    (files_indexed, 0, 0, 0, 0),
+                    Vec::new(),
                 )
             } else {
                 // Single progress bar (no embedding or no semantic)
-                let phase1_bar = Arc::new(ProgressBar::with_4_labels(
-                    total_files as u64,
-                    "files",
-                    "indexed",
-                    "failed",
-                    "embedded",
-                    bar_options,
-                ));
-                let phase1_status = StatusLine::new(Arc::clone(&phase1_bar));
+                let phase1_bar = show_progress.then(|| {
+                    Arc::new(ProgressBar::with_4_labels(
+                        total_files as u64,
+                        "files",
+                        "indexed",
+                        "failed",
+                        "embedded",
+                        bar_options,
+                    ))
+                });
+                let phase1_status = phase1_bar
+                    .as_ref()
+                    .map(|bar| StatusLine::new(Arc::clone(bar)));
 
                 // has_embedding is false here, so semantic and pool are never
                 // both present: the embed stage cannot run in this arm.
-                let (stats, unresolved, bindings, barriers, cache, metrics) = self.run_phase1(
+                let (stats, unresolved, bindings, barriers, _cache, metrics) = self.run_phase1(
                     FileSource::Walk(root.to_path_buf()),
                     Arc::clone(&index),
                     Phase1Options {
-                        progress: ProgressSink::Bar(phase1_bar.clone()),
+                        progress: phase1_bar
+                            .clone()
+                            .map_or(ProgressSink::Silent, ProgressSink::Bar),
                         embed: None,
                     },
                 )?;
@@ -370,7 +506,9 @@ impl Pipeline {
                 if let Some(m) = metrics {
                     m.log();
                 }
-                eprintln!("{phase1_bar}");
+                if let Some(bar) = phase1_bar {
+                    eprintln!("{bar}");
+                }
 
                 let files_indexed = stats.files_indexed;
                 (
@@ -378,10 +516,10 @@ impl Pipeline {
                     unresolved,
                     bindings,
                     barriers,
-                    cache,
                     CleanupStats::default(),
                     0,
-                    (files_indexed, 0, 0),
+                    (files_indexed, 0, 0, 0, 0),
+                    Vec::new(),
                 )
             }
         } else {
@@ -389,13 +527,15 @@ impl Pipeline {
             let discover_stage = DiscoverStage::new(root, self.config.discover_threads)
                 .with_index(Arc::clone(&index))
                 .with_workspace_root(self.settings.workspace_root.clone());
-            let discover_result = discover_stage.run_incremental()?;
+            let mut discover_result = discover_stage.run_incremental()?;
 
             if discover_result.is_empty() {
                 return Ok(IncrementalStats {
                     new_files: 0,
                     modified_files: 0,
                     deleted_files: 0,
+                    renamed_files: 0,
+                    invalidated_caller_files: 0,
                     deleted_symbols: 0,
                     index_stats: IndexStats::new(),
                     cleanup_stats: CleanupStats::default(),
@@ -404,10 +544,15 @@ impl Pipeline {
                 });
             }
 
+            let modified_on_disk = discover_result.modified_files.len();
+            let invalidated_caller_files =
+                Self::invalidate_target_callers(&index, &mut discover_result)?;
+
             let files_to_index: Vec<PathBuf> = discover_result
                 .new_files
                 .iter()
                 .chain(discover_result.modified_files.iter())
+                .chain(discover_result.renamed_files.iter().map(|(_, new)| new))
                 .cloned()
                 .collect();
 
@@ -425,29 +570,51 @@ impl Pipeline {
 
             let mut cleanup_stats = CleanupStats::default();
             let mut deleted_symbols = 0;
+            let mut captured_inbound: Vec<
+                crate::indexing::pipeline::stages::cleanup::CapturedInboundEdge,
+            > = Vec::new();
             if !discover_result.deleted_files.is_empty() {
                 let stats = cleanup_stage.cleanup_files(&discover_result.deleted_files)?;
                 cleanup_stats.files_cleaned += stats.files_cleaned;
                 cleanup_stats.symbols_removed += stats.symbols_removed;
                 deleted_symbols = stats.symbols_removed;
             }
-            if !discover_result.modified_files.is_empty() {
-                let stats = cleanup_stage.cleanup_files(&discover_result.modified_files)?;
+            // Relocation cleanup runs BEFORE the modified capture: edges
+            // sourced in renamed files must already be gone from the
+            // searcher when the modified files capture, or a dead from-id
+            // gets rebound.
+            if !discover_result.renamed_files.is_empty() {
+                let (stats, captured) = cleanup_stage.cleanup_files_for_relocation(
+                    &discover_result.renamed_files,
+                    &discover_result.modified_files,
+                )?;
                 cleanup_stats.files_cleaned += stats.files_cleaned;
                 cleanup_stats.symbols_removed += stats.symbols_removed;
+                captured_inbound.extend(captured);
+            }
+            if !discover_result.modified_files.is_empty() {
+                let (stats, captured) =
+                    cleanup_stage.cleanup_files_for_reindex(&discover_result.modified_files)?;
+                cleanup_stats.files_cleaned += stats.files_cleaned;
+                cleanup_stats.symbols_removed += stats.symbols_removed;
+                captured_inbound.extend(captured);
             }
 
             // Create Phase 1 bar with actual files to index count
             // Labels: files, indexed, failed, embedded (for embedding visibility)
-            let phase1_bar = Arc::new(ProgressBar::with_4_labels(
-                files_to_index.len() as u64,
-                "files",
-                "indexed",
-                "failed",
-                "embedded",
-                bar_options,
-            ));
-            let phase1_status = StatusLine::new(Arc::clone(&phase1_bar));
+            let phase1_bar = show_progress.then(|| {
+                Arc::new(ProgressBar::with_4_labels(
+                    files_to_index.len() as u64,
+                    "files",
+                    "indexed",
+                    "failed",
+                    "embedded",
+                    bar_options,
+                ))
+            });
+            let phase1_status = phase1_bar
+                .as_ref()
+                .map(|bar| StatusLine::new(Arc::clone(bar)));
 
             let embed = match (&semantic, &embedding_pool) {
                 (Some(sem), Some(pool)) => Some(EmbedOptions {
@@ -460,7 +627,9 @@ impl Pipeline {
                 FileSource::List(files_to_index),
                 Arc::clone(&index),
                 Phase1Options {
-                    progress: ProgressSink::Bar(phase1_bar.clone()),
+                    progress: phase1_bar
+                        .clone()
+                        .map_or(ProgressSink::Silent, ProgressSink::Bar),
                     embed,
                 },
             )?;
@@ -470,54 +639,100 @@ impl Pipeline {
             if let Some(m) = metrics {
                 m.log();
             }
-            eprintln!("{phase1_bar}");
-
-            // Seed Phase 2 from the persisted index: the run-scoped cache
-            // holds only this run's files, hiding unchanged files' symbols
-            // and re-export aliases from resolution.
-            let cache = SymbolLookupCache::from_index(&index)?;
+            if let Some(bar) = phase1_bar {
+                eprintln!("{bar}");
+            }
 
             let counts = (
                 discover_result.new_files.len(),
-                discover_result.modified_files.len(),
+                modified_on_disk,
                 discover_result.deleted_files.len(),
+                discover_result.renamed_files.len(),
+                invalidated_caller_files,
             );
             (
                 stats,
                 unresolved,
                 bindings,
                 barriers,
-                cache,
                 cleanup_stats,
                 deleted_symbols,
                 counts,
+                captured_inbound,
             )
         };
 
-        // Run Phase 2 with separate progress bar
-        let symbol_cache = Arc::new(symbol_cache);
-        let phase2_stats = self.run_phase2_maybe_bar(
-            unresolved,
-            variable_bindings,
-            this_barriers,
-            symbol_cache,
-            Arc::clone(&index),
-            true,
-        )?;
-
-        // Save embeddings
-        self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
+        // Resolution is deferred: accumulate this root's Phase 1 outputs.
+        pending.unresolved.extend(unresolved);
+        pending.variable_bindings.extend(variable_bindings);
+        pending.this_barriers.extend(this_barriers);
+        pending.captured_inbound.extend(captured_inbound);
+        pending.ran = true;
 
         Ok(IncrementalStats {
             new_files: discover_counts.0,
             modified_files: discover_counts.1,
             deleted_files: discover_counts.2,
+            renamed_files: discover_counts.3,
+            invalidated_caller_files: discover_counts.4,
             deleted_symbols,
             index_stats,
             cleanup_stats,
-            phase2_stats,
+            phase2_stats: Phase2Stats::default(),
             elapsed: start.elapsed(),
         })
+    }
+
+    /// Resolve everything accumulated by deferred runs: seed the
+    /// candidate table from the persisted index (run-scoped caches hold
+    /// only their own walk's files, hiding other roots' and unchanged
+    /// files' symbols and re-export aliases), run Phase 2 once, re-point
+    /// captured inbound edges at the committed replacements, persist
+    /// embeddings. A `pending` from all-cached runs is a no-op.
+    ///
+    /// Borrows `pending` and clones its unresolved relationships,
+    /// bindings, and barriers once (one extra copy of Phase 1's output,
+    /// alive for the duration of Phase 2), so the caller keeps the value.
+    /// Repeating the call is safe only after `WriterUnavailable`: after
+    /// `Ok` or any other error, committed rows would be written again.
+    pub fn resolve_pending(
+        &self,
+        pending: &PendingResolution,
+        index: Arc<DocumentIndex>,
+        semantic: Option<Arc<Mutex<SimpleSemanticSearch>>>,
+        show_progress: bool,
+    ) -> PipelineResult<Phase2Stats> {
+        if !pending.ran {
+            return Ok(Phase2Stats::default());
+        }
+        let semantic_path = self.settings.index_path.join("semantic");
+
+        let symbol_cache = Arc::new(SymbolLookupCache::from_index(&index)?);
+        let phase2_stats = self.run_phase2_maybe_bar(
+            pending.unresolved.clone(),
+            pending.variable_bindings.clone(),
+            pending.this_barriers.clone(),
+            symbol_cache,
+            Arc::clone(&index),
+            show_progress,
+        )?;
+
+        // Phase 2 has stored the changed files' own edges; the replacements
+        // are committed and findable, so the edges captured from unchanged
+        // files can be re-pointed at them.
+        if !pending.captured_inbound.is_empty() {
+            let rebind_stage = if let Some(ref sem) = semantic {
+                CleanupStage::new(Arc::clone(&index), &semantic_path).with_semantic(Arc::clone(sem))
+            } else {
+                CleanupStage::new(Arc::clone(&index), &semantic_path)
+            };
+            rebind_stage.rebind_inbound_edges(&pending.captured_inbound)?;
+        }
+
+        // Save embeddings
+        self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
+
+        Ok(phase2_stats)
     }
 
     /// Index a directory with optional progress bar.
@@ -549,14 +764,15 @@ impl Pipeline {
         let discover_stage = DiscoverStage::new(root, self.config.discover_threads)
             .with_index(Arc::clone(&index))
             .with_workspace_root(self.settings.workspace_root.clone());
-        let discover_result = discover_stage.run_incremental()?;
+        let mut discover_result = discover_stage.run_incremental()?;
 
         tracing::info!(
             target: "pipeline",
-            "Incremental discovery: {} new, {} modified, {} deleted",
+            "Incremental discovery: {} new, {} modified, {} deleted, {} renamed",
             discover_result.new_files.len(),
             discover_result.modified_files.len(),
-            discover_result.deleted_files.len()
+            discover_result.deleted_files.len(),
+            discover_result.renamed_files.len()
         );
 
         if discover_result.is_empty() {
@@ -564,6 +780,8 @@ impl Pipeline {
                 new_files: 0,
                 modified_files: 0,
                 deleted_files: 0,
+                renamed_files: 0,
+                invalidated_caller_files: 0,
                 deleted_symbols: 0,
                 index_stats: IndexStats::new(),
                 cleanup_stats: CleanupStats::default(),
@@ -572,11 +790,16 @@ impl Pipeline {
             });
         }
 
-        // Combine new + modified for indexing
+        let modified_on_disk = discover_result.modified_files.len();
+        let invalidated_caller_files =
+            Self::invalidate_target_callers(&index, &mut discover_result)?;
+
+        // Combine new + modified + renamed-to paths for indexing
         let files_to_index: Vec<PathBuf> = discover_result
             .new_files
             .iter()
             .chain(discover_result.modified_files.iter())
+            .chain(discover_result.renamed_files.iter().map(|(_, new)| new))
             .cloned()
             .collect();
 
@@ -603,12 +826,32 @@ impl Pipeline {
             deleted_symbols = stats.symbols_removed;
         }
 
-        // Cleanup modified files (old data must be removed before re-indexing)
-        if !discover_result.modified_files.is_empty() {
-            let stats = cleanup_stage.cleanup_files(&discover_result.modified_files)?;
+        // Relocation cleanup runs BEFORE the modified capture: edges sourced
+        // in renamed files must already be gone from the searcher when the
+        // modified files capture, or a dead from-id gets rebound.
+        let mut captured_inbound = Vec::new();
+        if !discover_result.renamed_files.is_empty() {
+            let (stats, captured) = cleanup_stage.cleanup_files_for_relocation(
+                &discover_result.renamed_files,
+                &discover_result.modified_files,
+            )?;
             cleanup_stats.files_cleaned += stats.files_cleaned;
             cleanup_stats.symbols_removed += stats.symbols_removed;
             cleanup_stats.embeddings_removed += stats.embeddings_removed;
+            captured_inbound.extend(captured);
+        }
+
+        // Cleanup modified files (old data must be removed before re-indexing).
+        // Capture the edges pointing into them first: deleting a file's rows
+        // also deletes every edge targeting its symbols, and the re-index
+        // re-derives only the file's OWN outgoing edges.
+        if !discover_result.modified_files.is_empty() {
+            let (stats, captured) =
+                cleanup_stage.cleanup_files_for_reindex(&discover_result.modified_files)?;
+            cleanup_stats.files_cleaned += stats.files_cleaned;
+            cleanup_stats.symbols_removed += stats.symbols_removed;
+            cleanup_stats.embeddings_removed += stats.embeddings_removed;
+            captured_inbound.extend(captured);
         }
 
         // Run Phase 1 on the files to index
@@ -649,13 +892,21 @@ impl Pipeline {
             show_progress,
         )?;
 
+        // Replacements are committed and findable now, so the captured edges
+        // can be re-pointed at them.
+        if !captured_inbound.is_empty() {
+            cleanup_stage.rebind_inbound_edges(&captured_inbound)?;
+        }
+
         // Save embeddings
         self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
 
         Ok(IncrementalStats {
             new_files: discover_result.new_files.len(),
-            modified_files: discover_result.modified_files.len(),
+            modified_files: modified_on_disk,
             deleted_files: discover_result.deleted_files.len(),
+            renamed_files: discover_result.renamed_files.len(),
+            invalidated_caller_files,
             deleted_symbols,
             index_stats,
             cleanup_stats,

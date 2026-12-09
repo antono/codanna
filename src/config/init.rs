@@ -127,10 +127,10 @@ impl Settings {
             } else if line.starts_with("max_retry_attempts = ") {
                 result.push_str("\n# Retry attempts for transient file system errors\n");
                 result.push_str("# Exponential backoff: 100ms, 200ms, 400ms delays\n");
-            } else if line.starts_with("ignore_patterns = ") {
-                result.push_str("\n# Additional patterns to ignore during indexing\n");
             } else if line.starts_with("indexed_paths = ") {
                 result.push_str("\n# List of directories to index\n");
+                result
+                    .push_str("# Ignore rules: .gitignore and .codannaignore (gitignore syntax)\n");
                 result.push_str("# Add folders using: codanna add-dir <path>\n");
                 result.push_str("# Remove folders using: codanna remove-dir <path>\n");
                 result.push_str("# List all folders using: codanna list-dirs\n");
@@ -195,6 +195,13 @@ impl Settings {
                 result
                     .push_str("# Each instance uses ~86MB RAM. Higher values = faster indexing.\n");
                 result.push_str("# Set to 1 for low-memory systems, 4-6 for high-end machines.\n");
+                result.push_str(
+                    "# Also sizes the ONNX Runtime thread pool every local embedding session\n",
+                );
+                result.push_str(
+                    "# shares (about 2N-1 busy threads at peak). Clamped to 1..=logical CPUs.\n",
+                );
+                result.push_str("# Fixed at first use in a process; restart serve to change it.\n");
                 result
                     .push_str("\n# Remote embedding server (optional, replaces local fastembed)\n");
                 result.push_str("# Supports OpenAI, Ollama, vLLM, Infinity, or any OpenAI-compatible endpoint.\n");

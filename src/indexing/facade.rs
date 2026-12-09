@@ -208,7 +208,10 @@ impl IndexFacade {
             )
         } else {
             let model = &self.settings.semantic_search.model;
-            SimpleSemanticSearch::from_model_name(model)?
+            SimpleSemanticSearch::from_model_name(
+                model,
+                self.settings.semantic_search.embedding_threads,
+            )?
         };
 
         self.semantic_search = Some(Arc::new(Mutex::new(semantic)));
@@ -249,7 +252,7 @@ impl IndexFacade {
             let load_result = if is_remote {
                 SimpleSemanticSearch::load_remote(path)
             } else {
-                SimpleSemanticSearch::load(path)
+                SimpleSemanticSearch::load(path, self.settings.semantic_search.embedding_threads)
             };
             match load_result {
                 Ok(semantic) => {
@@ -446,6 +449,23 @@ impl IndexFacade {
                 tracing::warn!(target: "facade", "get_all_symbols error: {e}");
                 Vec::new()
             })
+    }
+
+    /// Visit every symbol row once (bulk read; ordering unspecified).
+    pub fn for_each_symbol<E: From<crate::storage::StorageError>>(
+        &self,
+        visit: impl FnMut(Symbol) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.document_index.for_each_symbol(visit)
+    }
+
+    /// Visit every relationship row once as `(from, to, relationship)`
+    /// (bulk read; ordering unspecified).
+    pub fn for_each_relationship<E: From<crate::storage::StorageError>>(
+        &self,
+        visit: impl FnMut(SymbolId, SymbolId, crate::relationship::Relationship) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.document_index.for_each_relationship(visit)
     }
 
     /// Get symbols by file ID.
@@ -1033,9 +1053,6 @@ impl IndexFacade {
     // Mutation Methods (delegate to Pipeline)
     // =========================================================================
 
-    /// Index a single file using the parallel pipeline.
-    ///
-    /// Returns `IndexingResult::Indexed` with the file ID on success.
     /// File records key off path text: an uncanonical root or file path
     /// (`./src`, `x/../x`) addresses a key space disjoint from the
     /// registered indexed_paths walks, re-indexing every file as new and
@@ -1046,6 +1063,52 @@ impl IndexFacade {
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
     }
 
+    /// Files the index walk would discover under `scope`.
+    ///
+    /// Decided by the same walker `index_directory` uses, rooted at the
+    /// OWNING registered indexed path -- so .gitignore/.codannaignore
+    /// chains, the dot-file skip, and enabled-extension filters apply
+    /// exactly as the batch walk applies them, including to scopes
+    /// inside ignored directories. Empty when no registered root
+    /// contains `scope`.
+    pub fn discoverable_files(&self, scope: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let scope = Self::canonical_or_raw(scope);
+        let Some(root) = self
+            .settings
+            .indexed_paths_cache
+            .iter()
+            .filter(|r| scope.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+        else {
+            return Vec::new();
+        };
+        crate::indexing::walker::FileWalker::new(Arc::clone(&self.settings))
+            .walk(root)
+            .filter(|p| p.starts_with(&scope))
+            .collect()
+    }
+
+    /// Directories the index walk would traverse under `scope`, with the
+    /// same root-anchored ignore chains as [`Self::discoverable_files`].
+    /// Feeds watch registration for created directories.
+    pub fn discoverable_dirs(&self, scope: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let scope = Self::canonical_or_raw(scope);
+        let Some(root) = self
+            .settings
+            .indexed_paths_cache
+            .iter()
+            .filter(|r| scope.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+        else {
+            return Vec::new();
+        };
+        crate::indexing::walker::FileWalker::new(Arc::clone(&self.settings))
+            .walk_dirs(root)
+            .filter(|p| p.starts_with(&scope))
+            .collect()
+    }
+
+    /// Index a single file, returning `Cached` when its content hash is unchanged.
     pub fn index_file(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -1063,7 +1126,11 @@ impl IndexFacade {
             self.embedding_pool.clone(),
         )?;
 
-        Ok(crate::IndexingResult::Indexed(stats.file_id))
+        if stats.cached {
+            Ok(crate::IndexingResult::Cached(stats.file_id))
+        } else {
+            Ok(crate::IndexingResult::Indexed(stats.file_id))
+        }
     }
 
     /// Index a single file with optional force re-indexing.
@@ -1127,7 +1194,10 @@ impl IndexFacade {
         self.add_indexed_path(path);
 
         Ok(IndexingStats {
-            files_indexed: stats.new_files + stats.modified_files,
+            files_indexed: stats.new_files
+                + stats.modified_files
+                + stats.renamed_files
+                + stats.invalidated_caller_files,
             symbols_found: stats.index_stats.symbols_found,
             relationships_resolved: stats.phase2_stats.defines_resolved
                 + stats.phase2_stats.calls_resolved
@@ -1135,6 +1205,69 @@ impl IndexFacade {
             files_removed: stats.deleted_files,
             symbols_removed: stats.deleted_symbols,
         })
+    }
+
+    /// `index_directory` with resolution deferred into `pending`.
+    ///
+    /// For per-root loops that must keep warn-and-continue semantics
+    /// (serve batch sync, watcher config handler, MCP reindex): call
+    /// this per root, then `resolve_deferred` once so cross-root
+    /// imports bind regardless of loop order. `relationships_resolved`
+    /// in the returned stats is 0 by construction.
+    pub fn index_directory_deferred(
+        &mut self,
+        path: &Path,
+        force: bool,
+        pending: &mut crate::indexing::pipeline::PendingResolution,
+    ) -> FacadeResult<IndexingStats> {
+        let path = &Self::canonical_or_raw(path);
+        if self.has_semantic_search() {
+            if let Err(e) = self.ensure_embedding_pool() {
+                tracing::warn!("Failed to initialize embedding pool: {e}");
+            }
+        }
+        let stats = self.pipeline.index_incremental_deferred(
+            path,
+            Arc::clone(&self.document_index),
+            self.semantic_search.clone(),
+            self.embedding_pool.clone(),
+            force,
+            false,
+            0,
+            pending,
+        )?;
+
+        // Update tracked paths
+        self.add_indexed_path(path);
+
+        Ok(IndexingStats {
+            files_indexed: stats.new_files
+                + stats.modified_files
+                + stats.renamed_files
+                + stats.invalidated_caller_files,
+            symbols_found: stats.index_stats.symbols_found,
+            relationships_resolved: 0,
+            files_removed: stats.deleted_files,
+            symbols_removed: stats.deleted_symbols,
+        })
+    }
+
+    /// Resolve everything accumulated by `index_directory_deferred` calls.
+    ///
+    /// Borrows `pending`: after an `Err` for which
+    /// `IndexError::is_writer_unavailable` holds, nothing was written and
+    /// the same value may be passed again.
+    pub fn resolve_deferred(
+        &mut self,
+        pending: &crate::indexing::pipeline::PendingResolution,
+    ) -> FacadeResult<()> {
+        self.pipeline.resolve_pending(
+            pending,
+            Arc::clone(&self.document_index),
+            self.semantic_search.clone(),
+            false,
+        )?;
+        Ok(())
     }
 
     /// Index a directory with advanced options.
@@ -1149,72 +1282,113 @@ impl IndexFacade {
         force: bool,
         max_files: Option<usize>,
     ) -> crate::IndexResult<crate::indexing::progress::IndexStats> {
+        let dirs = [dir.as_ref().to_path_buf()];
+        let mut stats =
+            self.index_directories_with_options(&dirs, progress, dry_run, force, max_files)?;
+        Ok(stats.pop().unwrap_or_default())
+    }
+
+    /// Index multiple directories as one run: Phase 1 walks each root in
+    /// order, resolution runs once after the last root so cross-root
+    /// imports bind regardless of registration order. Returns per-root
+    /// stats aligned with `dirs`.
+    pub fn index_directories_with_options(
+        &mut self,
+        dirs: &[PathBuf],
+        progress: bool,
+        dry_run: bool,
+        force: bool,
+        max_files: Option<usize>,
+    ) -> crate::IndexResult<Vec<crate::indexing::progress::IndexStats>> {
         use crate::indexing::FileWalker;
+        use crate::indexing::pipeline::PendingResolution;
         use crate::indexing::progress::IndexStats;
 
-        let dir = &Self::canonical_or_raw(dir.as_ref());
-        let walker = FileWalker::new(Arc::clone(&self.settings));
-        let files: Vec<_> = walker.walk(dir).collect();
+        let mut pending = PendingResolution::default();
+        let mut all_stats = Vec::with_capacity(dirs.len());
 
-        // Apply max_files limit if specified
-        let files = if let Some(max) = max_files {
-            files.into_iter().take(max).collect()
-        } else {
-            files
-        };
+        for dir in dirs {
+            let dir = &Self::canonical_or_raw(dir);
+            let walker = FileWalker::new(Arc::clone(&self.settings));
+            let files: Vec<_> = walker.walk(dir).collect();
 
-        let total_files = files.len();
+            // Apply max_files limit if specified
+            let files = if let Some(max) = max_files {
+                files.into_iter().take(max).collect()
+            } else {
+                files
+            };
 
-        // Handle dry-run mode
-        if dry_run {
-            println!("Would index {total_files} files:");
-            for (i, file_path) in files.iter().enumerate() {
-                if i < 5 {
-                    println!("  {}", file_path.display());
-                } else if i == 5 && total_files > 5 {
-                    println!("  ... and {} more files", total_files - 5);
-                    break;
+            let total_files = files.len();
+
+            // Handle dry-run mode
+            if dry_run {
+                println!("Would index {total_files} files:");
+                for (i, file_path) in files.iter().enumerate() {
+                    if i < 5 {
+                        println!(
+                            "  {}",
+                            crate::parsing::paths::render_absolute_path(file_path).display()
+                        );
+                    } else if i == 5 && total_files > 5 {
+                        println!("  ... and {} more files", total_files - 5);
+                        break;
+                    }
+                }
+
+                let mut stats = IndexStats::new();
+                stats.files_indexed = total_files;
+                all_stats.push(stats);
+                continue;
+            }
+
+            // Auto-force mode for empty indexes (clean index behaves like --force)
+            let force = force || self.document_count().unwrap_or(0) == 0;
+
+            if self.has_semantic_search() {
+                if let Err(e) = self.ensure_embedding_pool() {
+                    tracing::warn!("Failed to initialize embedding pool: {e}");
                 }
             }
 
-            let mut stats = IndexStats::new();
-            stats.files_indexed = total_files;
-            return Ok(stats);
+            // Phase 1 only; resolution is deferred until every root walked
+            let pipeline_stats = self.pipeline.index_incremental_deferred(
+                dir,
+                Arc::clone(&self.document_index),
+                self.semantic_search.clone(),
+                self.embedding_pool.clone(),
+                force,
+                progress && total_files > 0,
+                total_files,
+                &mut pending,
+            )?;
+
+            // Update tracked paths
+            self.add_indexed_path(dir);
+
+            // Convert to IndexStats format using pipeline's actual timing
+            let mut stats = IndexStats::default();
+            stats.files_indexed = pipeline_stats.new_files
+                + pipeline_stats.modified_files
+                + pipeline_stats.renamed_files
+                + pipeline_stats.invalidated_caller_files;
+            stats.symbols_found = pipeline_stats.index_stats.symbols_found;
+            stats.files_removed = pipeline_stats.deleted_files;
+            stats.symbols_removed = pipeline_stats.deleted_symbols;
+            stats.elapsed = pipeline_stats.elapsed;
+            all_stats.push(stats);
         }
 
-        // Auto-force mode for empty indexes (clean index behaves like --force)
-        let force = force || self.document_count().unwrap_or(0) == 0;
-
-        if self.has_semantic_search() {
-            if let Err(e) = self.ensure_embedding_pool() {
-                tracing::warn!("Failed to initialize embedding pool: {e}");
-            }
+        if !dry_run {
+            self.pipeline.resolve_pending(
+                &pending,
+                Arc::clone(&self.document_index),
+                self.semantic_search.clone(),
+                progress,
+            )?;
         }
 
-        // Use Pipeline for indexing with progress flag
-        // The pipeline manages progress bars internally for clean sequential display
-        let pipeline_stats = self.pipeline.index_incremental_with_progress_flag(
-            dir,
-            Arc::clone(&self.document_index),
-            self.semantic_search.clone(),
-            self.embedding_pool.clone(),
-            force,
-            progress && total_files > 0,
-            total_files,
-        )?;
-
-        // Update tracked paths
-        self.add_indexed_path(dir);
-
-        // Convert to IndexStats format using pipeline's actual timing
-        let mut stats = IndexStats::default();
-        stats.files_indexed = pipeline_stats.new_files + pipeline_stats.modified_files;
-        stats.symbols_found = pipeline_stats.index_stats.symbols_found;
-        stats.files_removed = pipeline_stats.deleted_files;
-        stats.symbols_removed = pipeline_stats.deleted_symbols;
-        stats.elapsed = pipeline_stats.elapsed;
-
-        Ok(stats)
+        Ok(all_stats)
     }
 
     /// Sync with configuration (compare stored vs config paths).
@@ -1242,12 +1416,20 @@ impl IndexFacade {
             }
         }
 
-        // Index new directories with progress if enabled
-        // Use force=true since these are new directories being indexed for the first time
+        // Index new directories with progress if enabled. Discovery diffs
+        // each root against the index: a root missing from the stored paths
+        // may already be indexed (serve's settings reload does not persist
+        // them), and the force lane would add its files a second time.
+        // Resolution is deferred until every new root has walked so
+        // cross-root imports bind regardless of add order.
+        let mut pending = crate::indexing::pipeline::PendingResolution::default();
         for path in &to_add {
             // Visual separator and directory label (stderr syncs with progress bars)
             eprintln!();
-            eprintln!("Indexing directory: {}", path.display());
+            eprintln!(
+                "Indexing directory: {}",
+                crate::parsing::paths::render_absolute_path(path).display()
+            );
 
             // Count files first for accurate progress bar
             let file_count = if progress {
@@ -1258,18 +1440,28 @@ impl IndexFacade {
                 0
             };
 
-            let result = self.pipeline.index_incremental_with_progress_flag(
+            let result = self.pipeline.index_incremental_deferred(
                 path,
                 Arc::clone(&self.document_index),
                 self.semantic_search.clone(),
                 self.embedding_pool.clone(),
-                true, // force: new directories should be fully indexed
+                false,
                 progress,
                 file_count,
+                &mut pending,
             )?;
-            stats.files_indexed += result.new_files + result.modified_files;
+            stats.files_indexed += result.new_files
+                + result.modified_files
+                + result.renamed_files
+                + result.invalidated_caller_files;
             stats.symbols_found += result.index_stats.symbols_found;
         }
+        self.pipeline.resolve_pending(
+            &pending,
+            Arc::clone(&self.document_index),
+            self.semantic_search.clone(),
+            progress,
+        )?;
         stats.added_dirs = to_add.len();
 
         // Remove files from removed directories
@@ -2350,7 +2542,8 @@ mod tests {
             );
             let path = facade.get_file_path(callees[0].file_id).unwrap_or_default();
             assert!(
-                callees[0].name.as_ref() == "helper" && path.ends_with("z/Base.java"),
+                callees[0].name.as_ref() == "helper"
+                    && std::path::Path::new(&path).ends_with("z/Base.java"),
                 "must resolve to the inherited parent's member, not the decoy \
                  (force={force}), got: {picked:?}"
             );
@@ -3006,5 +3199,2252 @@ mod tests {
                  (force={force}), got: {picked:?}"
             );
         }
+    }
+
+    // Regression: re-indexing a file used to delete every edge pointing INTO
+    // it. CleanupStage removed relationships in both directions for the
+    // file's symbols, and the re-index that followed re-derived only that
+    // file's OWN outgoing edges -- so edges owned by unchanged files died
+    // silently and healed only on --force. Witnessed on gin @ 9914178:
+    // 2159 -> 1969 edges after touching two files, identical under the CLI
+    // lane, `serve --watch`, and the `codanna mcp <TOOL> --watch` preflight.
+    #[test]
+    fn reindexing_a_file_preserves_edges_pointing_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def helper(self):\n        return 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("child.py"),
+            "from pkg.base import Base\n\n\
+             class Child(Base):\n    def run(self):\n        return self.helper()\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        // The incremental lane has no walk root; its strip base comes from
+        // registered indexed paths (see .claude/rules/verification-gate.md).
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+        assert!(
+            fresh > 0,
+            "seed pass must produce cross-file edges to make this meaningful"
+        );
+        let inbound_before = inbound_edge_names(&facade, "helper");
+        assert!(
+            !inbound_before.is_empty(),
+            "fixture must produce at least one caller of helper before the touch"
+        );
+
+        // Touch the edge TARGET file. Its own content is semantically
+        // unchanged; the edges at risk originate in child.py, which is
+        // untouched.
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def helper(self):\n        return 1\n\n# touched\n",
+        )
+        .unwrap();
+        facade.index_file(src.join("base.py")).unwrap();
+
+        assert_eq!(
+            inbound_edge_names(&facade, "helper"),
+            inbound_before,
+            "edges owned by the unchanged child.py must survive a re-index of base.py"
+        );
+        assert_eq!(
+            facade.relationship_count(),
+            fresh,
+            "re-indexing a file must not shed edges pointing into it"
+        );
+    }
+
+    // Rebind must not resurrect. A symbol the edit genuinely removed has no
+    // replacement, so its inbound edges stay dead -- this is the invariant
+    // that makes deleting them during cleanup safe. A best-effort rebind that
+    // left unmatched captures in place would trade a recall gap for an edge
+    // pointing at a symbol that no longer exists.
+    #[test]
+    fn reindexing_drops_inbound_edges_whose_target_the_edit_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def helper(self):\n        return 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("child.py"),
+            "from pkg.base import Base\n\n\
+             class Child(Base):\n    def run(self):\n        return self.helper()\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        assert_eq!(
+            inbound_edge_names(&facade, "helper").len(),
+            1,
+            "fixture must start with one caller of helper"
+        );
+
+        // The edit deletes helper outright.
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def other(self):\n        return 1\n",
+        )
+        .unwrap();
+        facade.index_file(src.join("base.py")).unwrap();
+
+        assert!(
+            facade.find_symbols_by_name("helper", None).is_empty(),
+            "helper is gone from source, so it must be gone from the index"
+        );
+        let run = facade.find_symbols_by_name("run", None);
+        assert_eq!(run.len(), 1, "run must still exist");
+        // Asserting merely "no callee named helper" is too weak: a
+        // best-effort rebind would re-point the edge at some OTHER symbol in
+        // the file and slip past that check. run called exactly one thing,
+        // and that thing is gone, so its callee set must be empty.
+        let callees: Vec<String> = facade
+            .get_called_functions(run[0].id)
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        assert!(
+            callees.is_empty(),
+            "an edge whose target the edit removed must be dropped, not rebound \
+             to a surviving symbol; got: {callees:?}"
+        );
+    }
+
+    // The batch incremental lane is a separate entry point from the
+    // single-file lane the watcher uses, and it is the one behind bare
+    // `codanna index` and the `codanna mcp <TOOL> --watch` preflight. Both
+    // must preserve inbound edges; fixing only one leaves the defect live for
+    // the CLI-only agent workflow.
+    #[test]
+    fn batch_incremental_reindex_preserves_edges_pointing_into_the_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def helper(self):\n        return 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("child.py"),
+            "from pkg.base import Base\n\n\
+             class Child(Base):\n    def run(self):\n        return self.helper()\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+        let inbound_before = inbound_edge_names(&facade, "helper");
+        assert!(
+            !inbound_before.is_empty(),
+            "fixture must produce at least one caller of helper before the touch"
+        );
+
+        std::fs::write(
+            src.join("base.py"),
+            "class Base:\n    def helper(self):\n        return 1\n\n# touched\n",
+        )
+        .unwrap();
+        // Re-index through the DIRECTORY lane, not index_file.
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            inbound_edge_names(&facade, "helper"),
+            inbound_before,
+            "batch incremental must preserve edges owned by the unchanged child.py"
+        );
+        assert_eq!(
+            facade.relationship_count(),
+            fresh,
+            "batch incremental must not shed edges pointing into the changed file"
+        );
+    }
+
+    // Two files edited in one run, with edges between them. The naive capture
+    // (exclude only the captured file's own symbols) records a from-id living
+    // in the OTHER changed file, which is itself getting fresh ids -- the
+    // rebind then persists an edge from a dead symbol. Witnessed on gin as 4
+    // `<orphan:Some(N)>` rows gained; single-file tests cannot reach it.
+    #[test]
+    fn reindexing_two_mutually_referencing_files_at_once_creates_no_orphan_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("__init__.py"), "").unwrap();
+        let base = "class Base:\n    def helper(self):\n        return 1\n";
+        let child = "from pkg.base import Base\n\n\
+                     class Child(Base):\n    def run(self):\n        return self.helper()\n";
+        std::fs::write(src.join("base.py"), base).unwrap();
+        std::fs::write(src.join("child.py"), child).unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+
+        // Touch BOTH ends of the cross-file edge in the same run.
+        std::fs::write(src.join("base.py"), format!("{base}\n# touched\n")).unwrap();
+        std::fs::write(src.join("child.py"), format!("{child}\n# touched\n")).unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            facade.relationship_count(),
+            fresh,
+            "editing both ends at once must not gain duplicate or orphan edges"
+        );
+        // Every surviving edge must have a live symbol on both ends.
+        let helper = facade.find_symbols_by_name("helper", None);
+        assert_eq!(helper.len(), 1);
+        for (from, to, _) in facade.get_relationships_for_symbol(helper[0].id).unwrap() {
+            assert!(
+                facade.get_symbol(from).is_some(),
+                "edge from a dead symbol id {from:?} survived the rebind"
+            );
+            assert!(
+                facade.get_symbol(to).is_some(),
+                "edge to a dead symbol id {to:?} survived the rebind"
+            );
+        }
+    }
+
+    // The line is a proxy for identity and any edit above a symbol breaks it.
+    // Two impl blocks each defining `new` are told apart by their containing
+    // type, which no range shift can move. Verified with a PREPEND, not an
+    // append: appending leaves every start line intact and so cannot exercise
+    // the tie at all.
+    #[test]
+    fn rebind_disambiguates_same_name_members_by_scope_across_a_line_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let types = "pub struct Alpha;\npub struct Beta;\n\
+                     impl Alpha {\n    pub fn make() -> u32 { 1 }\n}\n\
+                     impl Beta {\n    pub fn make() -> u32 { 2 }\n}\n";
+        std::fs::write(src.join("types.rs"), types).unwrap();
+        std::fs::write(
+            src.join("user.rs"),
+            "use crate::types::Alpha;\npub fn go() -> u32 { Alpha::make() }\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+        let go = facade.find_symbols_by_name("go", None);
+        assert_eq!(go.len(), 1);
+        let before: Vec<String> = facade
+            .get_called_functions(go[0].id)
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        assert!(
+            before.iter().any(|n| n == "make"),
+            "fixture must resolve Alpha::make before the shift; got {before:?}"
+        );
+
+        // PREPEND: every symbol in types.rs shifts down one line.
+        std::fs::write(src.join("types.rs"), format!("// shifted\n{types}")).unwrap();
+        facade.index_file(src.join("types.rs")).unwrap();
+
+        let go = facade.find_symbols_by_name("go", None);
+        let after: Vec<String> = facade
+            .get_called_functions(go[0].id)
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        assert_eq!(
+            after, before,
+            "an edge into one of two same-named members must survive an edit \
+             that shifts every line in the target file"
+        );
+        assert_eq!(facade.relationship_count(), fresh);
+    }
+
+    // Watcher-eligibility parity lock: discoverable_files answers "would
+    // the index walk pick this file up" by WALKING FROM THE REGISTERED
+    // ROOT, so .gitignore/.codannaignore chains apply exactly as the
+    // batch walk applies them -- including to scopes INSIDE an ignored
+    // directory, which a walk rooted at the scope itself would miss.
+    #[test]
+    fn discoverable_files_match_walk_semantics_from_registered_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(pkg.join("generated")).unwrap();
+        std::fs::create_dir_all(pkg.join("newmod")).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(root.join(".codannaignore"), "vendor/\n").unwrap();
+        std::fs::write(pkg.join("a.py"), "def a():\n    pass\n").unwrap();
+        std::fs::write(pkg.join("generated/b.py"), "def b():\n    pass\n").unwrap();
+        std::fs::write(root.join("vendor/c.py"), "def c():\n    pass\n").unwrap();
+        std::fs::write(pkg.join(".hidden.py"), "def h():\n    pass\n").unwrap();
+        std::fs::write(pkg.join("d.txt"), "not code").unwrap();
+        std::fs::write(pkg.join("newmod/e.py"), "def e():\n    pass\n").unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings
+            .add_indexed_path(root.clone())
+            .expect("register indexed path");
+        let facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        // Compare PathBufs, not display strings: component-wise equality is
+        // separator-agnostic where a `/`-joined string compare is not.
+        let names = |scope: &std::path::Path| -> Vec<std::path::PathBuf> {
+            let mut v: Vec<std::path::PathBuf> = facade
+                .discoverable_files(scope)
+                .into_iter()
+                .map(|p| p.strip_prefix(&canonical_root).unwrap().to_path_buf())
+                .collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(
+            names(&root),
+            vec![
+                std::path::PathBuf::from("pkg/a.py"),
+                std::path::PathBuf::from("pkg/newmod/e.py")
+            ],
+            "root scope: ignore chains, dot-files, and extensions filter"
+        );
+        assert_eq!(
+            names(&pkg.join("newmod")),
+            vec![std::path::PathBuf::from("pkg/newmod/e.py")],
+            "subtree scope restricts to the subtree"
+        );
+        assert_eq!(
+            names(&pkg.join("generated")),
+            Vec::<std::path::PathBuf>::new(),
+            "a scope inside an ignored directory is empty because the \
+             chain anchors at the registered root"
+        );
+        assert_eq!(
+            names(&dir.path().join("outside")),
+            Vec::<std::path::PathBuf>::new(),
+            "a scope outside every registered root is empty"
+        );
+    }
+
+    // Companion to discoverable_files for watch registration: dirs the
+    // walk would traverse under a scope, ignore chains anchored at the
+    // registered root. An empty new module dir is yielded (it needs a
+    // watch before files land in it); an ignored subtree is not.
+    #[test]
+    fn discoverable_dirs_yield_traversable_subtree_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("newmod/empty_sub")).unwrap();
+        std::fs::create_dir_all(root.join("newmod/generated/deep")).unwrap();
+        std::fs::write(root.join(".gitignore"), "generated/\n").unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings
+            .add_indexed_path(root.clone())
+            .expect("register indexed path");
+        let facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let mut dirs: Vec<std::path::PathBuf> = facade
+            .discoverable_dirs(&root.join("newmod"))
+            .into_iter()
+            .map(|p| p.strip_prefix(&canonical_root).unwrap().to_path_buf())
+            .collect();
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("newmod"),
+                std::path::PathBuf::from("newmod/empty_sub")
+            ],
+            "empty dirs watched, ignored subtree pruned by the root-anchored chain"
+        );
+    }
+
+    // Strip-base lock: a recorded workspace_root carrying a symlink
+    // component must derive module paths identical to the canonical
+    // control. Settings go through Settings::load_from — the boundary
+    // that canonicalizes — because hand-built Settings bypass the fix.
+    // Fresh lane; the CLI witness shape (indexing a subdir of the
+    // recorded root, so the workspace_root tier is the one that matters).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_recorded_root_derives_canonical_module_paths_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("base.py"), "def helper():\n    pass\n").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let module_for = |leg: &str, recorded_root: &std::path::Path| {
+            let toml_path = dir.path().join(format!("settings-{leg}.toml"));
+            std::fs::write(
+                &toml_path,
+                format!(
+                    "workspace_root = \"{}\"\nindex_path = \"{}\"\n",
+                    recorded_root.display(),
+                    dir.path().join(format!("index-{leg}")).display(),
+                ),
+            )
+            .unwrap();
+            let settings = Settings::load_from(&toml_path).unwrap();
+            let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+            facade.index_directory(&pkg, true).unwrap();
+            let syms = facade.find_symbols_by_name("helper", None);
+            assert_eq!(syms.len(), 1, "one helper expected ({leg})");
+            syms[0].module_path.clone()
+        };
+
+        let control = module_for("control", &canonical_root);
+        let probe = module_for("probe", &link);
+        assert_eq!(
+            control.as_deref(),
+            Some("pkg.base"),
+            "control must derive relative to the recorded root"
+        );
+        assert_eq!(
+            probe, control,
+            "symlinked recorded root must match the canonical control"
+        );
+    }
+
+    // Watcher-lane strip lock: index_file_single normalizes the incoming
+    // absolute path against workspace_root for storage. A symlinked
+    // recorded root made that strip fail, storing the file under its
+    // absolute path — keyed differently from the batch lane's relative
+    // form, so the re-index minted a DUPLICATE identity instead of
+    // replacing the row. Both legs re-index one changed file through
+    // facade.index_file after a batch seed and must agree with the
+    // canonical control on symbol count, module path, and stored form.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_recorded_root_single_file_reindex_keeps_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let leg = |leg: &str, recorded_root: &std::path::Path| {
+            std::fs::write(pkg.join("base.py"), "def helper():\n    pass\n").unwrap();
+            let toml_path = dir.path().join(format!("settings-sf-{leg}.toml"));
+            std::fs::write(
+                &toml_path,
+                format!(
+                    "workspace_root = \"{}\"\nindex_path = \"{}\"\n",
+                    recorded_root.display(),
+                    dir.path().join(format!("index-sf-{leg}")).display(),
+                ),
+            )
+            .unwrap();
+            let settings = Settings::load_from(&toml_path).unwrap();
+            let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+            facade.index_directory(&pkg, true).unwrap();
+
+            std::fs::write(
+                pkg.join("base.py"),
+                "def helper():\n    pass\n\ndef extra():\n    pass\n",
+            )
+            .unwrap();
+            facade.index_file(pkg.join("base.py")).unwrap();
+
+            let syms = facade.find_symbols_by_name("helper", None);
+            assert_eq!(
+                syms.len(),
+                1,
+                "single-file re-index must replace the row, not mint a \
+                 duplicate identity ({leg})"
+            );
+            let stored = facade.get_file_path(syms[0].file_id).unwrap_or_default();
+            (syms[0].module_path.clone(), stored)
+        };
+
+        let (control_module, control_path) = leg("control", &canonical_root);
+        let (probe_module, probe_path) = leg("probe", &link);
+        assert_eq!(
+            control_module.as_deref(),
+            Some("pkg.base"),
+            "control must derive relative to the recorded root"
+        );
+        assert_eq!(
+            (probe_module, probe_path),
+            (control_module, control_path),
+            "symlinked recorded root must match the canonical control"
+        );
+    }
+
+    /// Names of symbols holding an inbound edge to the (single) symbol
+    /// called `name`. Sorted so comparisons are order-independent.
+    // A pure rename is a relocation, not delete+create: the byte-identical
+    // replacement carries the same symbols, so edges owned by unchanged
+    // callers must survive, re-pointed at the new file's ids. Pairing
+    // evidence is the stored content hash; go makes the rename semantically
+    // neutral because package identity comes from the directory, not the
+    // file name.
+    #[test]
+    fn renaming_a_file_relocates_inbound_edges_from_unchanged_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("callee.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.go"),
+            "package pkg\n\nfunc Run() int {\n\treturn Helper()\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+        let inbound_before = inbound_edge_names(&facade, "Helper");
+        assert!(
+            !inbound_before.is_empty(),
+            "fixture must produce a caller of Helper before the rename"
+        );
+
+        std::fs::rename(src.join("callee.go"), src.join("callee_renamed.go")).unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            inbound_edge_names(&facade, "Helper"),
+            inbound_before,
+            "a pure rename must relocate inbound edges owned by the unchanged caller"
+        );
+        assert_eq!(
+            facade.relationship_count(),
+            fresh,
+            "a pure rename must not shed edges"
+        );
+    }
+
+    // Rename plus content edit forms no exact-hash pair: it enters the
+    // run as an unpaired deleted-plus-new set. No rebind occurs -- the
+    // deleted target's callers re-enter the parse-and-resolve lane, and
+    // source evidence selects the destination. Go package identity is
+    // path-independent, so the unchanged caller's bare call resolves to
+    // the edited destination exactly as a fresh index does.
+    #[test]
+    fn renaming_with_a_content_edit_restores_supported_caller_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("callee.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.go"),
+            "package pkg\n\nfunc Run() int {\n\treturn Helper()\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        assert_eq!(inbound_edge_names(&facade, "Helper"), vec!["Run:Calls"]);
+
+        std::fs::remove_file(src.join("callee.go")).unwrap();
+        std::fs::write(
+            src.join("callee_renamed.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 2\n}\n",
+        )
+        .unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            inbound_edge_names(&facade, "Helper"),
+            vec!["Run:Calls"],
+            "an edited relocation must re-resolve the caller to the edited \
+             destination when source evidence supports it"
+        );
+
+        let oracle_dir = tempfile::tempdir().unwrap();
+        let mut oracle_settings = Settings {
+            index_path: oracle_dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        oracle_settings.add_indexed_path(src.clone()).unwrap();
+        let mut oracle = IndexFacade::new(std::sync::Arc::new(oracle_settings)).unwrap();
+        oracle.index_directory(&src, false).unwrap();
+        assert_eq!(
+            facade.relationship_count(),
+            oracle.relationship_count(),
+            "incremental edge set must match the fresh oracle after an \
+             edited relocation"
+        );
+    }
+
+    // Genuine-deletion control: a change set with no new files keeps
+    // die-with-target semantics -- no caller invalidation fires, and
+    // the result still matches the fresh oracle because the caller's
+    // evidence has no surviving referent.
+    #[test]
+    fn genuine_deletion_kills_inbound_edges_and_matches_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("callee.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.go"),
+            "package pkg\n\nfunc Run() int {\n\treturn Helper()\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        assert_eq!(inbound_edge_names(&facade, "Helper"), vec!["Run:Calls"]);
+
+        std::fs::remove_file(src.join("callee.go")).unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert!(
+            facade.find_symbols_by_name("Helper", None).is_empty(),
+            "a genuinely deleted target must not resurrect"
+        );
+
+        let oracle_dir = tempfile::tempdir().unwrap();
+        let mut oracle_settings = Settings {
+            index_path: oracle_dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        oracle_settings.add_indexed_path(src.clone()).unwrap();
+        let mut oracle = IndexFacade::new(std::sync::Arc::new(oracle_settings)).unwrap();
+        oracle.index_directory(&src, false).unwrap();
+        assert_eq!(
+            facade.relationship_count(),
+            oracle.relationship_count(),
+            "incremental edge set must match the fresh oracle after a \
+             genuine deletion"
+        );
+    }
+
+    // Unrelated delete-plus-new control: the deleted target's callers
+    // re-enter the run, but the unrelated new file is not a
+    // destination -- resolution finds no referent and the edge dies,
+    // matching the fresh oracle.
+    #[test]
+    fn unrelated_delete_plus_new_drops_edges_without_false_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("callee.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.go"),
+            "package pkg\n\nfunc Run() int {\n\treturn Helper()\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        assert_eq!(inbound_edge_names(&facade, "Helper"), vec!["Run:Calls"]);
+
+        std::fs::remove_file(src.join("callee.go")).unwrap();
+        std::fs::write(
+            src.join("other.go"),
+            "package pkg\n\nfunc Other() int {\n\treturn 9\n}\n",
+        )
+        .unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert!(
+            facade.find_symbols_by_name("Helper", None).is_empty(),
+            "the deleted target must not resurrect"
+        );
+        let runs = facade.find_symbols_by_name("Run", None);
+        assert_eq!(runs.len(), 1);
+        assert!(
+            facade.get_called_functions(runs[0].id).is_empty(),
+            "the re-resolved caller must not bind to the unrelated new file"
+        );
+
+        let oracle_dir = tempfile::tempdir().unwrap();
+        let mut oracle_settings = Settings {
+            index_path: oracle_dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        oracle_settings.add_indexed_path(src.clone()).unwrap();
+        let mut oracle = IndexFacade::new(std::sync::Arc::new(oracle_settings)).unwrap();
+        oracle.index_directory(&src, false).unwrap();
+        assert_eq!(
+            facade.relationship_count(),
+            oracle.relationship_count(),
+            "incremental edge set must match the fresh oracle after an \
+             unrelated delete-plus-new batch"
+        );
+    }
+
+    // The drop side of edited relocation: a path-coupled import is dead
+    // evidence, and re-resolution must fail closed rather than select a
+    // destination -- no pairing, no fuzzy pick. Same decoy discipline as
+    // the pure-rename stale-import lock.
+    #[test]
+    fn edited_relocation_drops_stale_import_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let pkg = src.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(pkg.join("util.py"), "def helper():\n    pass\n").unwrap();
+        std::fs::write(pkg.join("decoy.py"), "def helper():\n    return 1\n").unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            "from pkg.util import helper\n\n\ndef run():\n    return helper()\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        let helper_callee_count = |facade: &IndexFacade| -> usize {
+            let runs = facade.find_symbols_by_name("run", None);
+            assert_eq!(runs.len(), 1, "fixture expects exactly one `run`");
+            facade
+                .get_called_functions(runs[0].id)
+                .iter()
+                .filter(|s| s.name.as_ref() == "helper")
+                .count()
+        };
+
+        facade.index_directory(&src, true).unwrap();
+        assert_eq!(helper_callee_count(&facade), 1);
+
+        std::fs::remove_file(pkg.join("util.py")).unwrap();
+        std::fs::write(pkg.join("util_renamed.py"), "def helper():\n    return 3\n").unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            helper_callee_count(&facade),
+            0,
+            "a dead import after an edited relocation must fail closed, \
+             not pick a destination"
+        );
+
+        let oracle_dir = tempfile::tempdir().unwrap();
+        let mut oracle_settings = Settings {
+            index_path: oracle_dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        oracle_settings.add_indexed_path(src.clone()).unwrap();
+        let mut oracle = IndexFacade::new(std::sync::Arc::new(oracle_settings)).unwrap();
+        oracle.index_directory(&src, true).unwrap();
+        assert_eq!(
+            facade.relationship_count(),
+            oracle.relationship_count(),
+            "incremental edge set must match the fresh oracle after an \
+             edited relocation with a stale import"
+        );
+    }
+
+    // Relocation changes the target's path identity; the persisted edge
+    // carries only resolved endpoints, so unchanged callers re-enter the
+    // parse-and-resolve lane and source evidence decides survival. The
+    // decoy makes the fail-closed arm deterministic: with the import
+    // dead, two same-named candidates and no evidence must drop the
+    // edge, exactly as a fresh index of the renamed tree does.
+    #[test]
+    fn renaming_a_file_drops_stale_import_edges_via_caller_reresolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let pkg = src.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(pkg.join("util.py"), "def helper():\n    pass\n").unwrap();
+        std::fs::write(pkg.join("decoy.py"), "def helper():\n    return 1\n").unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            "from pkg.util import helper\n\n\ndef run():\n    return helper()\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        let helper_callees = |facade: &IndexFacade| -> Vec<String> {
+            let runs = facade.find_symbols_by_name("run", None);
+            assert_eq!(runs.len(), 1, "fixture expects exactly one `run`");
+            facade
+                .get_called_functions(runs[0].id)
+                .iter()
+                .filter(|s| s.name.as_ref() == "helper")
+                .map(|s| facade.get_file_path(s.file_id).unwrap_or_default())
+                .collect()
+        };
+
+        facade.index_directory(&src, true).unwrap();
+        let before = helper_callees(&facade);
+        assert_eq!(
+            before.len(),
+            1,
+            "import-bound call must resolve pre-rename, got: {before:?}"
+        );
+        assert!(before[0].ends_with("util.py"), "got: {before:?}");
+
+        std::fs::rename(pkg.join("util.py"), pkg.join("util_renamed.py")).unwrap();
+        facade.index_directory(&src, false).unwrap();
+        let incremental = helper_callees(&facade);
+        let incremental_count = facade.relationship_count();
+
+        let oracle_dir = tempfile::tempdir().unwrap();
+        let mut oracle_settings = Settings {
+            index_path: oracle_dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        oracle_settings.add_indexed_path(src.clone()).unwrap();
+        let mut oracle = IndexFacade::new(std::sync::Arc::new(oracle_settings)).unwrap();
+        oracle.index_directory(&src, true).unwrap();
+
+        assert!(
+            helper_callees(&oracle).is_empty(),
+            "oracle premise: a fresh index must fail closed on the dead import"
+        );
+        assert!(
+            incremental.is_empty(),
+            "a relocation must re-resolve the caller; the stale-import edge \
+             drops, got: {incremental:?}"
+        );
+        assert_eq!(
+            incremental_count,
+            oracle.relationship_count(),
+            "incremental edge set must match the fresh oracle after relocation"
+        );
+    }
+
+    // A caller that is itself modified in the relocation's change set
+    // enters the run exactly once: discovery already carries it, so
+    // invalidation must not add it again. Double-entry would parse the
+    // file twice in one batch and duplicate its rows.
+    #[test]
+    fn relocation_with_a_co_modified_caller_indexes_the_caller_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("callee.go"),
+            "package pkg\n\nfunc Helper() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        let caller = "package pkg\n\nfunc Run() int {\n\treturn Helper()\n}\n";
+        std::fs::write(src.join("caller.go"), caller).unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, false).unwrap();
+        let fresh = facade.relationship_count();
+        assert_eq!(inbound_edge_names(&facade, "Helper"), vec!["Run:Calls"]);
+
+        std::fs::rename(src.join("callee.go"), src.join("callee_renamed.go")).unwrap();
+        std::fs::write(src.join("caller.go"), format!("// touched\n{caller}")).unwrap();
+        facade.index_directory(&src, false).unwrap();
+
+        assert_eq!(
+            inbound_edge_names(&facade, "Helper"),
+            vec!["Run:Calls"],
+            "the co-modified caller's edge must survive exactly once"
+        );
+        assert_eq!(
+            facade.relationship_count(),
+            fresh,
+            "one relocation plus one semantics-preserving edit must not \
+             change the edge count"
+        );
+        let runs = facade.find_symbols_by_name("Run", None);
+        assert_eq!(
+            runs.len(),
+            1,
+            "double-entry would duplicate the caller's rows"
+        );
+    }
+
+    // Out-of-tree lock: the fixture root is an external tempdir, so stored
+    // file paths are ABSOLUTE -- the lane every in-tree suite misses. The
+    // shape is the three.js drop signature: a typed-receiver member call
+    // whose receiver type arrives through a parent-relative import from a
+    // file TWO levels deep. Normalizing `../math/Vector4.js` without the
+    // importing file's module identity yields `math.Vector4`, not
+    // `app.math.Vector4`, and the mirrored decoy tree makes every suffix
+    // rescue ambiguous -- only a builder that consumes the parse-derived
+    // module_path can bind the import. A fabricated-root re-derivation
+    // starves the binding and the member edge fails closed.
+    #[test]
+    fn js_out_of_tree_import_bound_receiver_member_call_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        std::fs::create_dir_all(src.join("app/sub")).unwrap();
+        std::fs::create_dir_all(src.join("app/math")).unwrap();
+        std::fs::create_dir_all(src.join("legacy/math")).unwrap();
+        std::fs::write(
+            src.join("app/math/Vector4.js"),
+            "export class Vector4 {\n  set(x, y, z, w) {\n    return this;\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("legacy/math/Vector4.js"),
+            "export class Vector4 {\n  set(x, y, z, w) {\n    return null;\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("app/sub/main.js"),
+            "import { Vector4 } from '../math/Vector4.js';\n\n\
+             export function setup() {\n  const color = new Vector4();\n  return color.set(1, 2, 3, 4);\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        // force: the full lane resolves on the run-scoped cache, whose
+        // symbols carry the collect-stage ABSOLUTE paths -- the lane the
+        // battery witnesses. The non-force lane re-reads symbols through
+        // the decode boundary, which relativizes paths and masks the
+        // fabricated-root failure.
+        facade.index_directory(&src, true).unwrap();
+
+        let setup = facade
+            .find_symbols_by_name("setup", None)
+            .into_iter()
+            .next()
+            .expect("setup indexed");
+        let callees = facade.get_called_functions(setup.id);
+        let set_callees: Vec<_> = callees.iter().filter(|c| &*c.name == "set").collect();
+        assert_eq!(
+            set_callees.len(),
+            1,
+            "setup must resolve its import-anchored receiver member call: {callees:?}"
+        );
+        assert!(
+            set_callees[0].file_path.ends_with("app/math/Vector4.js"),
+            "the binding must anchor the receiver to the imported class, got {}",
+            set_callees[0].file_path
+        );
+    }
+
+    // Dotted-stem lock: module strings cannot distinguish a stem dot
+    // (`app.web`) from a path separator, so string-domain normalization
+    // of `./app.core.js` against module `build.app.web` yields a module
+    // that matches no candidate and the import binding starves. The twin
+    // file makes the ladder's exactly-one rescue ambiguous, so only a
+    // path-domain resolution of the relative specifier can bind. force:
+    // the full lane resolves on the run-scoped cache (see the
+    // out-of-tree lock above).
+    #[test]
+    fn js_relative_import_between_dotted_stem_files_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        std::fs::create_dir_all(src.join("build")).unwrap();
+        std::fs::write(
+            src.join("build/app.core.js"),
+            "export function warn(msg) {\n  return msg;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("build/app.cjs"),
+            "function warn(msg) {\n  return msg;\n}\nmodule.exports = { warn };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("build/app.web.js"),
+            "import { warn } from './app.core.js';\n\nexport function generate() {\n  return warn(1);\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, true).unwrap();
+
+        let generate = facade
+            .find_symbols_by_name("generate", None)
+            .into_iter()
+            .next()
+            .expect("generate indexed");
+        let callees = facade.get_called_functions(generate.id);
+        assert_eq!(
+            callees.len(),
+            1,
+            "generate must bind its relative import despite the twin: {callees:?}"
+        );
+        assert!(
+            callees[0].file_path.ends_with("app.core.js"),
+            "the binding must pick the imported file, got {}",
+            callees[0].file_path
+        );
+    }
+
+    // TypeScript twin of the dotted-stem lock.
+    #[test]
+    fn ts_relative_import_between_dotted_stem_files_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        std::fs::create_dir_all(src.join("build")).unwrap();
+        std::fs::write(
+            src.join("build/app.core.ts"),
+            "export function warn(msg: string): string {\n  return msg;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("build/app.legacy.ts"),
+            "export function warn(msg: string): string {\n  return msg + '!';\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("build/app.web.ts"),
+            "import { warn } from './app.core';\n\nexport function generate(): string {\n  return warn('x');\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, true).unwrap();
+
+        let generate = facade
+            .find_symbols_by_name("generate", None)
+            .into_iter()
+            .next()
+            .expect("generate indexed");
+        let callees = facade.get_called_functions(generate.id);
+        assert_eq!(
+            callees.len(),
+            1,
+            "generate must bind its relative import despite the twin: {callees:?}"
+        );
+        assert!(
+            callees[0].file_path.ends_with("app.core.ts"),
+            "the binding must pick the imported file, got {}",
+            callees[0].file_path
+        );
+    }
+
+    // Aliased named import: the local binding (`renamed`) is not the
+    // imported member's name (`sharedTarget`). A builder that searches the
+    // target file by the local binding finds nothing, marks the binding
+    // External, installs no scope entry, and the call through the alias
+    // never gets a Calls edge. force: the full lane resolves on the
+    // run-scoped cache (see the out-of-tree lock above).
+    #[test]
+    fn ts_aliased_named_import_call_resolves_to_imported_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("target.ts"),
+            "export function sharedTarget(): number {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.ts"),
+            "import { sharedTarget as renamed } from './target';\n\n\
+             export function entry(): number {\n  return renamed();\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, true).unwrap();
+
+        let entry = facade
+            .find_symbols_by_name("entry", None)
+            .into_iter()
+            .next()
+            .expect("entry indexed");
+        let callees = facade.get_called_functions(entry.id);
+        assert_eq!(
+            callees.len(),
+            1,
+            "entry must resolve the call through the import alias: {callees:?}"
+        );
+        assert_eq!(&*callees[0].name, "sharedTarget");
+        assert!(
+            callees[0].file_path.ends_with("target.ts"),
+            "the edge must target the imported member's file, got {}",
+            callees[0].file_path
+        );
+    }
+
+    // JavaScript twin of the aliased named import lock.
+    #[test]
+    fn js_aliased_named_import_call_resolves_to_imported_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("target.js"),
+            "export function sharedTarget() {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller.js"),
+            "import { sharedTarget as renamed } from './target';\n\n\
+             export function entry() {\n  return renamed();\n}\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        facade.index_directory(&src, true).unwrap();
+
+        let entry = facade
+            .find_symbols_by_name("entry", None)
+            .into_iter()
+            .next()
+            .expect("entry indexed");
+        let callees = facade.get_called_functions(entry.id);
+        assert_eq!(
+            callees.len(),
+            1,
+            "entry must resolve the call through the import alias: {callees:?}"
+        );
+        assert_eq!(&*callees[0].name, "sharedTarget");
+        assert!(
+            callees[0].file_path.ends_with("target.js"),
+            "the edge must target the imported member's file, got {}",
+            callees[0].file_path
+        );
+    }
+
+    fn inbound_edge_names(facade: &IndexFacade, name: &str) -> Vec<String> {
+        let targets = facade.find_symbols_by_name(name, None);
+        assert_eq!(targets.len(), 1, "fixture expects exactly one `{name}`");
+        let mut callers: Vec<String> = facade
+            .get_relationships_for_symbol(targets[0].id)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, to, _)| *to == targets[0].id)
+            .map(|(from, _, rel)| {
+                let from_name = facade
+                    .get_symbol(from)
+                    .map(|s| s.name.to_string())
+                    .unwrap_or_else(|| format!("<{from:?}>"));
+                format!("{from_name}:{:?}", rel.kind)
+            })
+            .collect();
+        callers.sort();
+        callers
+    }
+
+    // Cross-root resolution locks: a tests-root import binding into a
+    // src-root symbol must produce its Calls edge in every walk order
+    // and lane. Per-root resolution with a run-scoped candidate table
+    // lost the edge under force and under reversed registration order,
+    // and the sync lane (new dir added to an existing index) lost it
+    // always.
+    fn write_two_root_python_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let src = root.join("src");
+        let tests = root.join("tests");
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        std::fs::create_dir_all(&tests).unwrap();
+        std::fs::write(src.join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(
+            src.join("pkg/mod.py"),
+            "def target_function():\n    return 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tests.join("test_mod.py"),
+            "from pkg.mod import target_function\n\ndef test_target_function():\n    assert target_function() == 42\n",
+        )
+        .unwrap();
+        (src, tests)
+    }
+
+    fn two_root_facade(index_root: &Path, src: &Path, tests: &Path) -> IndexFacade {
+        let mut settings = Settings {
+            index_path: index_root.join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(src.to_path_buf()).unwrap();
+        settings.add_indexed_path(tests.to_path_buf()).unwrap();
+        IndexFacade::new(std::sync::Arc::new(settings)).unwrap()
+    }
+
+    fn assert_cross_root_edge(facade: &IndexFacade, label: &str) {
+        let callers = facade.find_symbols_by_name("test_target_function", None);
+        assert_eq!(callers.len(), 1, "one test symbol expected ({label})");
+        let callees = facade.get_called_functions(callers[0].id);
+        let picked: Vec<String> = callees
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}@{}",
+                    s.name,
+                    facade.get_file_path(s.file_id).unwrap_or_default()
+                )
+            })
+            .collect();
+        assert_eq!(
+            callees.len(),
+            1,
+            "cross-root call must resolve ({label}), got: {picked:?}"
+        );
+        let path = facade.get_file_path(callees[0].file_id).unwrap_or_default();
+        assert!(
+            callees[0].name.as_ref() == "target_function"
+                && std::path::Path::new(&path).ends_with("pkg/mod.py"),
+            "edge must land on the src-root symbol ({label}), got: {picked:?}"
+        );
+    }
+
+    #[test]
+    fn multi_root_force_lane_resolves_cross_root_import_in_either_order() {
+        for reversed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, tests) = write_two_root_python_fixture(dir.path());
+            let mut facade = two_root_facade(dir.path(), &src, &tests);
+            let dirs = if reversed {
+                [tests.clone(), src.clone()]
+            } else {
+                [src.clone(), tests.clone()]
+            };
+            facade
+                .index_directories_with_options(&dirs, false, false, true, None)
+                .unwrap();
+            assert_cross_root_edge(&facade, &format!("force, reversed={reversed}"));
+        }
+    }
+
+    #[test]
+    fn multi_root_incremental_lane_resolves_cross_root_import_in_either_order() {
+        for reversed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, tests) = write_two_root_python_fixture(dir.path());
+            let mut facade = two_root_facade(dir.path(), &src, &tests);
+            let dirs = if reversed {
+                [tests.clone(), src.clone()]
+            } else {
+                [src.clone(), tests.clone()]
+            };
+            facade
+                .index_directories_with_options(&dirs, false, false, false, None)
+                .unwrap();
+            assert_cross_root_edge(&facade, &format!("incremental, reversed={reversed}"));
+        }
+    }
+
+    #[test]
+    fn sync_added_root_resolves_cross_root_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, tests) = write_two_root_python_fixture(dir.path());
+        let src = src.canonicalize().unwrap();
+        let tests = tests.canonicalize().unwrap();
+        let mut facade = two_root_facade(dir.path(), &src, &tests);
+
+        // First session: only src registered and indexed.
+        facade.index_directory(&src, false).unwrap();
+
+        // Second session: tests added to config; sync indexes the new
+        // root through incremental discovery.
+        facade
+            .sync_with_config(
+                Some(vec![src.clone()]),
+                &[src.clone(), tests.clone()],
+                false,
+            )
+            .unwrap();
+        assert_cross_root_edge(&facade, "sync-added root");
+    }
+
+    // A root indexed outside the CLI (serve's settings reload) is absent
+    // from the stored paths the next start diffs against. Sync must diff
+    // that root against the index; indexing it as new duplicates every
+    // symbol and edge under it.
+    #[test]
+    fn sync_of_an_already_indexed_root_duplicates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, tests) = write_two_root_python_fixture(dir.path());
+        let src = src.canonicalize().unwrap();
+        let tests = tests.canonicalize().unwrap();
+        let mut facade = two_root_facade(dir.path(), &src, &tests);
+        facade.index_directory(&src, false).unwrap();
+        let mut pending = crate::indexing::pipeline::PendingResolution::default();
+        facade
+            .index_directory_deferred(&tests, false, &mut pending)
+            .unwrap();
+        facade.resolve_deferred(&pending).unwrap();
+        let (symbols, relationships) = (facade.symbol_count(), facade.relationship_count());
+
+        facade
+            .sync_with_config(
+                Some(vec![src.clone()]),
+                &[src.clone(), tests.clone()],
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            (facade.symbol_count(), facade.relationship_count()),
+            (symbols, relationships)
+        );
+        assert_cross_root_edge(&facade, "sync over an indexed root");
+    }
+
+    // Serve-lane shape: a settled burst creates the importing and the
+    // imported file in DIFFERENT roots, and the batch sync loops the
+    // covered roots through per-root incremental runs — importing root
+    // first (the order that lost the edge when each run resolved
+    // against itself).
+
+    #[test]
+    fn deferred_directory_sync_resolves_cross_root_new_file_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let tests = dir.path().join("tests");
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        std::fs::create_dir_all(&tests).unwrap();
+        std::fs::write(src.join("pkg/__init__.py"), "").unwrap();
+        let mut facade = two_root_facade(dir.path(), &src, &tests);
+        facade
+            .index_directories_with_options(
+                &[src.clone(), tests.clone()],
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+
+        // The burst: both endpoint files appear at once.
+        std::fs::write(
+            src.join("pkg/mod.py"),
+            "def target_function():\n    return 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tests.join("test_mod.py"),
+            "from pkg.mod import target_function\n\ndef test_target_function():\n    assert target_function() == 42\n",
+        )
+        .unwrap();
+
+        let mut pending = crate::indexing::pipeline::PendingResolution::default();
+        facade
+            .index_directory_deferred(&tests, false, &mut pending)
+            .unwrap();
+        facade
+            .index_directory_deferred(&src, false, &mut pending)
+            .unwrap();
+        facade.resolve_deferred(&pending).unwrap();
+        assert_cross_root_edge(&facade, "deferred burst sync, tests root first");
+    }
+
+    // Modification lane under deferral: both endpoint files content-edit
+    // in one multi-root run, so cleanup captures the tests-root inbound
+    // edge, root B's cleanup runs between root A's Phase 1 and the
+    // single Phase 2, and the rebind re-points after resolution. The
+    // edge must survive exactly once.
+    #[test]
+    fn multi_root_incremental_edit_preserves_cross_root_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, tests) = write_two_root_python_fixture(dir.path());
+        let mut facade = two_root_facade(dir.path(), &src, &tests);
+        let dirs = [src.clone(), tests.clone()];
+        facade
+            .index_directories_with_options(&dirs, false, false, false, None)
+            .unwrap();
+        assert_cross_root_edge(&facade, "pre-edit");
+
+        // Prepend into the imported file (shifts ranges), append into
+        // the importer; both roots carry a modified file in one run.
+        std::fs::write(
+            src.join("pkg/mod.py"),
+            "# shifted\ndef target_function():\n    return 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tests.join("test_mod.py"),
+            "from pkg.mod import target_function\n\ndef test_target_function():\n    assert target_function() == 42\n# touched\n",
+        )
+        .unwrap();
+        facade
+            .index_directories_with_options(&dirs, false, false, false, None)
+            .unwrap();
+        assert_cross_root_edge(&facade, "post-edit");
+    }
+
+    // Lock for the pipeline's cached result: a second index of unchanged
+    // content is `Cached`; an edit is `Indexed` again and replaces the
+    // symbols.
+    #[test]
+    fn index_file_returns_cached_for_unchanged_content_and_indexed_for_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.py");
+        std::fs::write(&file, "def alpha():\n    pass\n").unwrap();
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(root.clone()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+
+        let first = facade.index_file(&file).unwrap();
+        let crate::IndexingResult::Indexed(file_id) = first else {
+            panic!("first index: expected Indexed, got {first:?}");
+        };
+        assert_eq!(
+            facade.index_file(&file).unwrap(),
+            crate::IndexingResult::Cached(file_id)
+        );
+
+        std::fs::write(&file, "def beta():\n    pass\n").unwrap();
+        assert!(matches!(
+            facade.index_file(&file).unwrap(),
+            crate::IndexingResult::Indexed(_)
+        ));
+        assert!(facade.find_symbols_by_name("alpha", None).is_empty());
+        assert_eq!(facade.find_symbols_by_name("beta", None).len(), 1);
+    }
+
+    // S4: with the index writer held by another handle, a deferred
+    // resolution must report failure, not success with zero rows.
+    #[test]
+    fn deferred_resolution_with_writer_held_elsewhere_is_an_error_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(root.join("pkg/mod.py"), "def callee():\n    return 42\n").unwrap();
+        std::fs::write(
+            root.join("use_mod.py"),
+            "from pkg.mod import callee\n\ndef caller():\n    return callee()\n",
+        )
+        .unwrap();
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(root.clone()).unwrap();
+        let settings = std::sync::Arc::new(settings);
+        let mut facade = IndexFacade::new(std::sync::Arc::clone(&settings)).unwrap();
+
+        let mut pending = crate::indexing::pipeline::PendingResolution::default();
+        facade
+            .index_directory_deferred(&root, false, &mut pending)
+            .unwrap();
+
+        let other =
+            DocumentIndex::new(dir.path().join("index").join("tantivy"), &settings).unwrap();
+        other.start_batch().unwrap();
+
+        let err = match facade.resolve_deferred(&pending) {
+            Ok(()) => {
+                other.rollback_batch().unwrap();
+                panic!(
+                    "resolution with the writer held elsewhere must fail, got Ok with {} relationship rows",
+                    facade.relationship_count()
+                );
+            }
+            Err(e) => e,
+        };
+        assert!(
+            err.is_writer_unavailable(),
+            "expected the nothing-written error, got: {err}"
+        );
+        // The storage source rides along in the message; the watcher
+        // classifies lock contention from it.
+        assert!(
+            err.to_string().contains("Failed to acquire Lockfile"),
+            "source not carried: {err}"
+        );
+        let callers = facade.find_symbols_by_name("caller", None);
+        assert_eq!(callers.len(), 1, "one caller symbol expected");
+        let caller_id = callers[0].id;
+        let rows_before = facade
+            .document_index()
+            .get_relationships_from(caller_id, RelationKind::Calls)
+            .unwrap();
+        assert!(rows_before.is_empty(), "nothing written: {rows_before:?}");
+
+        // The value is still held; the retry succeeds once the writer is free.
+        other.rollback_batch().unwrap();
+        facade.resolve_deferred(&pending).unwrap();
+        let rows = facade
+            .document_index()
+            .get_relationships_from(caller_id, RelationKind::Calls)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "exactly one Calls row expected: {rows:?}");
+        let callee = facade.get_symbol(rows[0].1).unwrap();
+        assert_eq!(callee.name.as_ref(), "callee");
+    }
+
+    // S1 (story 10): a Defines-only resolution releases the writer. The
+    // Defines row is durable and a second handle on the same directory
+    // can start a batch once resolve_deferred returns.
+    #[test]
+    fn deferred_resolution_of_defines_only_set_releases_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("decl.py"),
+            "class Widget:\n    def alpha(self):\n        pass\n",
+        )
+        .unwrap();
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(root.clone()).unwrap();
+        let settings = std::sync::Arc::new(settings);
+        let mut facade = IndexFacade::new(std::sync::Arc::clone(&settings)).unwrap();
+
+        let mut pending = crate::indexing::pipeline::PendingResolution::default();
+        facade
+            .index_directory_deferred(&root, false, &mut pending)
+            .unwrap();
+        facade.resolve_deferred(&pending).unwrap();
+
+        let classes = facade.find_symbols_by_name("Widget", None);
+        assert_eq!(classes.len(), 1, "one class symbol expected");
+        let rows = facade
+            .document_index()
+            .get_relationships_from(classes[0].id, RelationKind::Defines)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "exactly one Defines row expected: {rows:?}");
+        assert_eq!(facade.get_symbol(rows[0].1).unwrap().name.as_ref(), "alpha");
+
+        let other =
+            DocumentIndex::new(dir.path().join("index").join("tantivy"), &settings).unwrap();
+        other
+            .start_batch()
+            .expect("writer must be released after a Defines-only resolution");
+        other.rollback_batch().unwrap();
+    }
+
+    // Dangling relative import locks: each fixture's expected row set is a
+    // golden captured from the release binary of the tree before typed
+    // negative evidence landed, normalized to the relationship multiset
+    // (session-scoped ids stripped, endpoints identified by
+    // `<root>/<file>`, every metadata field kept, no dedup). Equality
+    // proves the fix moved no row these fixtures cover.
+
+    /// The relationship multiset of `facade`, one tab-separated row per
+    /// relationship, sorted. Mirrors the golden normalization exactly.
+    fn normalized_edges(facade: &IndexFacade) -> String {
+        use crate::dump::{DumpFilter, DumpStamp, Rows, write_dump};
+
+        let mut buf = Vec::new();
+        let filter = DumpFilter {
+            rows: Rows::Relationships,
+            ..Default::default()
+        };
+        let summary = write_dump(facade, DumpStamp::default(), &filter, &mut buf).unwrap();
+        assert_eq!(summary.orphan_edges_dropped, 0, "dump dropped orphan edges");
+        assert_eq!(summary.duplicate_symbol_ids, 0, "dump saw duplicate ids");
+
+        fn cell(value: &serde_json::Value) -> String {
+            match value {
+                serde_json::Value::Null => "-".to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }
+        }
+        fn ident(value: &serde_json::Value) -> String {
+            let path = value.as_str().unwrap_or("-").replace('\\', "/");
+            let parts: Vec<&str> = path.rsplit('/').take(2).collect();
+            parts.into_iter().rev().collect::<Vec<_>>().join("/")
+        }
+
+        let mut rows: Vec<String> = std::str::from_utf8(&buf)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|env| env["type"] == "result" && env["meta"]["entity_type"] == "relationship")
+            .map(|env| {
+                let d = &env["data"];
+                let m = &d["metadata"];
+                let meta_cell = |key: &str| {
+                    if m.is_null() {
+                        "-".to_string()
+                    } else {
+                        cell(&m[key])
+                    }
+                };
+                [
+                    cell(&d["relation"]),
+                    cell(&d["from"]["name"]),
+                    cell(&d["from"]["kind"]),
+                    ident(&d["from"]["file_path"]),
+                    cell(&d["from"]["line"]),
+                    cell(&d["to"]["name"]),
+                    cell(&d["to"]["kind"]),
+                    ident(&d["to"]["file_path"]),
+                    cell(&d["to"]["line"]),
+                    meta_cell("line"),
+                    meta_cell("column"),
+                    meta_cell("receiver"),
+                    meta_cell("static_call"),
+                    meta_cell("context"),
+                ]
+                .join("\t")
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|r| r + "\n").collect()
+    }
+
+    /// Index `lib` on the force lane and return its relationship multiset.
+    fn force_indexed_edges(dir: &Path, lib: &Path) -> String {
+        let mut settings = Settings {
+            index_path: dir.join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(lib.to_path_buf()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+        facade.index_directory(lib, true).unwrap();
+        normalized_edges(&facade)
+    }
+
+    fn write_lib(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+        let lib = dir.join("lib");
+        for (rel, content) in files {
+            let path = lib.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        lib
+    }
+
+    const SHARED_TARGET: &str = "export function sharedTarget() { return 42; }\n";
+    const CALL_SHARED_TARGET: &str = "import { sharedTarget } from './target';\nexport function entry() { return sharedTarget(); }\n";
+
+    /// One `f` at `<dep>` and a caller importing it through `<specifier>`,
+    /// indexed on the force lane: the relationship multiset.
+    fn single_import_edges(dep: &str, dep_source: &str, caller: &str, specifier: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                (dep, dep_source),
+                (
+                    caller,
+                    &format!(
+                        "import {{ f }} from '{specifier}';\nexport function entry() {{ return f(); }}\n"
+                    ),
+                ),
+            ],
+        );
+        force_indexed_edges(dir.path(), &lib)
+    }
+
+    // A specifier naming a sibling the path generator does not model
+    // (`./dep.js` for `dep.ts`, `dep.jsx`, `dep.tsx`, `dep.d.ts`) shares
+    // the file's first-dot stem with it, so absence of the literal path
+    // is not evidence and main's row survives.
+    #[test]
+    fn ts_substituted_extension_specifier_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_a/dep.ts",
+                "export function f() { return 1; }\n",
+                "repo_a/caller.ts",
+                "./dep.js"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f5-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_specifier_with_jsx_sibling_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_a/dep.jsx",
+                "export function f() { return 1; }\n",
+                "repo_a/caller.js",
+                "./dep.js"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f5b-js-jsx.rows")
+        );
+    }
+
+    #[test]
+    fn ts_jsx_specifier_with_tsx_sibling_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_a/dep.tsx",
+                "export function f() { return 1; }\n",
+                "repo_a/caller.ts",
+                "./dep.jsx"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f5b-ts-jsx-tsx.rows")
+        );
+    }
+
+    #[test]
+    fn ts_js_specifier_with_declaration_sibling_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_a/dep.d.ts",
+                "export declare const f: () => number;\n",
+                "repo_a/caller.ts",
+                "./dep.js"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f5b-ts-dts.rows")
+        );
+    }
+
+    // A barrel: `./index` is present but does not define `f`, so the
+    // lookup is `Unknown` and main's row through the ladder survives.
+    #[test]
+    fn ts_barrel_reexport_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/impl.ts", "export function f() { return 1; }\n"),
+                ("repo_a/index.ts", "export { f } from './impl';\n"),
+                (
+                    "repo_a/caller.ts",
+                    "import { f } from './index';\nexport function entry() { return f(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f6-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_barrel_reexport_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/impl.js", "export function f() { return 1; }\n"),
+                ("repo_a/index.js", "export { f } from './impl';\n"),
+                (
+                    "repo_a/caller.js",
+                    "import { f } from './index';\nexport function entry() { return f(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f6-js.rows")
+        );
+    }
+
+    // A package specifier is not relative: `Unknown`, and main's row
+    // through the ladder survives.
+    #[test]
+    fn ts_package_specifier_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_b/somepkg.ts",
+                "export function f() { return 1; }\n",
+                "repo_a/caller.ts",
+                "somepkg"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f8-pkg-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_package_specifier_rows_equal_golden() {
+        assert_eq!(
+            single_import_edges(
+                "repo_b/somepkg.js",
+                "export function f() { return 1; }\n",
+                "repo_a/caller.js",
+                "somepkg"
+            ),
+            include_str!("../../tests/fixtures/dangling_import/f8-pkg-js.rows")
+        );
+    }
+
+    /// Seed `lib` on the force lane and require the golden (positive
+    /// control), delete `deleted` under `lib`, then re-index on the
+    /// incremental lane and on the force lane: after each, no `kind` row
+    /// targets `foreign`.
+    fn assert_deletion_kills_kind_rows(
+        dir: &Path,
+        lib: &Path,
+        golden: &str,
+        deleted: &str,
+        kind: &str,
+        foreign: &str,
+    ) {
+        let mut settings = Settings {
+            index_path: dir.join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.add_indexed_path(lib.to_path_buf()).unwrap();
+        let mut facade = IndexFacade::new(std::sync::Arc::new(settings)).unwrap();
+        facade.index_directory(lib, true).unwrap();
+        assert_eq!(normalized_edges(&facade), golden, "positive control");
+
+        std::fs::remove_file(lib.join(deleted)).unwrap();
+        let mut wrong: Vec<String> = Vec::new();
+        for (lane, force) in [("incremental", false), ("force", true)] {
+            facade.index_directory(lib, force).unwrap();
+            let rows = normalized_edges(&facade);
+            let hits: Vec<&str> = rows
+                .lines()
+                .filter(|row| {
+                    row.starts_with(&format!("{kind}\t")) && row.contains(&format!("\t{foreign}\t"))
+                })
+                .collect();
+            if !hits.is_empty() {
+                wrong.push(format!("{lane}:\n{}\n", hits.join("\n")));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{kind} rows into {foreign} after deleting {deleted}:\n{}",
+            wrong.join("")
+        );
+    }
+
+    const BASE_CLASS: &str = "export class Base {\n  greet() { return 1; }\n}\n";
+    const FOREIGN_BASE_CLASS: &str = "export class Base {\n  greet() { return 2; }\n}\n";
+    const CHILD_CLASS: &str = "import { Base } from './base';\nexport class Child extends Base {\n  run() { return this.greet(); }\n}\n";
+    const SHAPE_INTERFACE: &str = "export interface Shape {\n  area(): number;\n}\n";
+
+    // Every relation kind honors the negative evidence: after the
+    // imported file is deleted, no Extends / Implements / Uses row lands
+    // on the foreign namesake.
+    #[test]
+    fn ts_extends_into_deleted_import_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/base.ts", BASE_CLASS),
+                ("repo_b/base.ts", FOREIGN_BASE_CLASS),
+                ("repo_a/child.ts", CHILD_CLASS),
+            ],
+        );
+        assert_deletion_kills_kind_rows(
+            dir.path(),
+            &lib,
+            include_str!("../../tests/fixtures/dangling_import/f10-extends-ts.rows"),
+            "repo_a/base.ts",
+            "Extends",
+            "repo_b/base.ts",
+        );
+    }
+
+    #[test]
+    fn js_extends_into_deleted_import_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/base.js", BASE_CLASS),
+                ("repo_b/base.js", FOREIGN_BASE_CLASS),
+                ("repo_a/child.js", CHILD_CLASS),
+            ],
+        );
+        assert_deletion_kills_kind_rows(
+            dir.path(),
+            &lib,
+            include_str!("../../tests/fixtures/dangling_import/f10-extends-js.rows"),
+            "repo_a/base.js",
+            "Extends",
+            "repo_b/base.js",
+        );
+    }
+
+    #[test]
+    fn ts_implements_into_deleted_import_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/shape.ts", SHAPE_INTERFACE),
+                ("repo_b/shape.ts", SHAPE_INTERFACE),
+                (
+                    "repo_a/square.ts",
+                    "import { Shape } from './shape';\nexport class Square implements Shape {\n  area() { return 4; }\n}\n",
+                ),
+            ],
+        );
+        assert_deletion_kills_kind_rows(
+            dir.path(),
+            &lib,
+            include_str!("../../tests/fixtures/dangling_import/f10-implements-ts.rows"),
+            "repo_a/shape.ts",
+            "Implements",
+            "repo_b/shape.ts",
+        );
+    }
+
+    #[test]
+    fn ts_uses_into_deleted_import_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/shape.ts", SHAPE_INTERFACE),
+                ("repo_b/shape.ts", SHAPE_INTERFACE),
+                (
+                    "repo_a/measure.ts",
+                    "import { Shape } from './shape';\nexport function measure(s: Shape): number {\n  return s.area();\n}\n",
+                ),
+            ],
+        );
+        assert_deletion_kills_kind_rows(
+            dir.path(),
+            &lib,
+            include_str!("../../tests/fixtures/dangling_import/f10-uses-ts.rows"),
+            "repo_a/shape.ts",
+            "Uses",
+            "repo_b/shape.ts",
+        );
+    }
+
+    // `./target.js` with no `target.*` sibling indexed and a foreign
+    // namesake: no same-stem file a substitution could name, so the
+    // specifier is dangling and the namesake must not bind. The shape has
+    // no positive control (binding through the substitution is out of
+    // scope); the sibling-present cases are the goldens above.
+    #[test]
+    fn ts_substituted_specifier_with_no_twin_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_b/target.ts", SHARED_TARGET),
+                (
+                    "repo_a/caller.ts",
+                    "import { sharedTarget } from './target.js';\nexport function entry() { return sharedTarget(); }\n",
+                ),
+            ],
+        );
+        let rows = force_indexed_edges(dir.path(), &lib);
+        assert!(
+            !rows.lines().any(|row| row.starts_with("Calls\tentry\t")),
+            "a dangling substituted specifier must not bind the foreign namesake:\n{rows}"
+        );
+    }
+
+    // An indexed target with zero symbols is present: file rows, not
+    // symbols, decide presence, so the import is not dangling.
+    #[test]
+    fn ts_empty_target_file_is_present_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/target.ts", ""),
+                ("repo_b/target.ts", SHARED_TARGET),
+                ("repo_a/caller.ts", CALL_SHARED_TARGET),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f7-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_empty_target_file_is_present_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/target.js", ""),
+                ("repo_b/target.js", SHARED_TARGET),
+                ("repo_a/caller.js", CALL_SHARED_TARGET),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f7-js.rows")
+        );
+    }
+
+    // A dangling import and a same-name function in the caller file: the
+    // scope hit on the file's own definition is independent evidence.
+    #[test]
+    fn ts_local_definition_wins_over_dangling_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                (
+                    "repo_b/helper.ts",
+                    "export function helper() { return 2; }\n",
+                ),
+                (
+                    "repo_a/caller.ts",
+                    "import { helper } from './missing';\nfunction helper() { return 1; }\nexport function entry() { return helper(); }\n",
+                ),
+            ],
+        );
+        let rows = force_indexed_edges(dir.path(), &lib);
+        assert_eq!(
+            rows,
+            include_str!("../../tests/fixtures/dangling_import/f9-ts.rows")
+        );
+        assert!(
+            rows.contains("\thelper\tFunction\trepo_a/caller.ts\t"),
+            "the call resolves to the local function: {rows}"
+        );
+    }
+
+    #[test]
+    fn js_local_definition_wins_over_dangling_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                (
+                    "repo_b/helper.js",
+                    "export function helper() { return 2; }\n",
+                ),
+                (
+                    "repo_a/caller.js",
+                    "import { helper } from './missing';\nfunction helper() { return 1; }\nexport function entry() { return helper(); }\n",
+                ),
+            ],
+        );
+        let rows = force_indexed_edges(dir.path(), &lib);
+        assert_eq!(
+            rows,
+            include_str!("../../tests/fixtures/dangling_import/f9-js.rows")
+        );
+        assert!(
+            rows.contains("\thelper\tFunction\trepo_a/caller.js\t"),
+            "the call resolves to the local function: {rows}"
+        );
+    }
+
+    // Aliased named import with the target indexed: the lookup keys on the
+    // member name and the file is present, never dangling.
+    #[test]
+    fn ts_aliased_named_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/dep.ts", "export function f() { return 1; }\n"),
+                ("repo_b/dep.ts", "export function f() { return 2; }\n"),
+                (
+                    "repo_a/caller.ts",
+                    "import { f as g } from './dep';\nexport function entry() { return g(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f12-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_aliased_named_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_a/dep.js", "export function f() { return 1; }\n"),
+                ("repo_b/dep.js", "export function f() { return 2; }\n"),
+                (
+                    "repo_a/caller.js",
+                    "import { f as g } from './dep';\nexport function entry() { return g(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f12-js.rows")
+        );
+    }
+
+    // Receiver-bearing calls (static and typed receiver) whose receiver
+    // type names a dangling import keep the pre-existing rows: the gate
+    // classifies by emitted metadata, and these rows carry a receiver.
+    const WIDGET: &str = "export class Widget {\n  render() { return 1; }\n  static create() { return new Widget(); }\n}\n";
+    const CALL_WIDGET: &str = "import { Widget } from './widget';\nexport function build() {\n  const w = new Widget();\n  w.render();\n  return Widget.create();\n}\n";
+
+    #[test]
+    fn ts_receiver_bearing_calls_on_dangling_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_b/widget.ts", WIDGET),
+                ("repo_a/caller.ts", CALL_WIDGET),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f13-ts.rows")
+        );
+    }
+
+    #[test]
+    fn js_receiver_bearing_calls_on_dangling_import_rows_equal_golden() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = write_lib(
+            dir.path(),
+            &[
+                ("repo_b/widget.js", WIDGET),
+                ("repo_a/caller.js", CALL_WIDGET),
+            ],
+        );
+        assert_eq!(
+            force_indexed_edges(dir.path(), &lib),
+            include_str!("../../tests/fixtures/dangling_import/f13-js.rows")
+        );
     }
 }

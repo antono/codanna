@@ -19,7 +19,7 @@ use crate::indexing::pipeline::types::{
     CallerContext, ResolutionContext, ResolvedBatch, ResolvedRelationship, SymbolLookupCache,
     UnresolvedRelationship,
 };
-use crate::parsing::resolution::{GenericInheritanceResolver, InheritanceResolver};
+use crate::parsing::resolution::{GenericInheritanceResolver, ImportOrigin, InheritanceResolver};
 use crate::parsing::{Import, LanguageBehavior, LanguageId};
 use crate::types::{FileId, SymbolId};
 use crate::{RelationKind, Symbol};
@@ -226,6 +226,21 @@ impl ResolveStage {
             }
         }
 
+        // A dangling import owns its name: the builder proved the target
+        // file absent from the index, so a same-name symbol anywhere else
+        // is not this reference's target. Receiver-less rows of every kind
+        // fail closed here, after the file's own definitions (scope hit)
+        // and the inheritance witness, before any name-keyed tier.
+        // Receiver-bearing rows carry their own evidence and keep it.
+        if Self::is_receiver_less(unresolved)
+            && context
+                .scope
+                .import_binding(&unresolved.to_name)
+                .is_some_and(|binding| binding.origin == ImportOrigin::Dangling)
+        {
+            return None;
+        }
+
         // For qualified static calls (`Type::method` / `Type.method`), the
         // tier-based `cache.resolve()` returns the local same-name candidate
         // before consulting any non-local match. Bypass tier logic and filter
@@ -241,40 +256,44 @@ impl ResolveStage {
             &context.imports,
         );
 
+        // A tier pick the guards reject is not evidence that the call has no
+        // target. The tier returns the caller-local same-name candidate first,
+        // and for an instance call that candidate is often a free function —
+        // never a member of the receiver's type. The receiver-typed arm still
+        // owns the evidence, so every arm ends there rather than at None. It
+        // re-filters to Method-kind candidates on the receiver's chain, so a
+        // rejected candidate cannot come back through it.
         match result {
             ResolveResult::Found(to_id) => {
-                if !self.is_compatible(
+                if self.is_compatible(
                     from_kind,
                     to_id,
                     unresolved.kind,
                     caller.file_id,
                     &caller.language_id,
-                ) {
-                    return None;
-                }
-                if !self.is_instance_type_compatible(
+                ) && self.is_instance_type_compatible(
                     unresolved,
                     to_id,
                     &caller.language_id,
                     context,
-                ) {
-                    return None;
-                }
-                if self.is_file_scoped_private_member_cross_file(
+                ) && !self.is_file_scoped_private_member_cross_file(
                     to_id,
                     caller.file_id,
                     &caller.language_id,
-                ) {
-                    return None;
+                ) && !self
+                    .is_unevidenced_cross_file_member_pick(to_id, unresolved, &caller, context)
+                {
+                    return self.accept_unwitnessed_pick(from_id, to_id, unresolved);
                 }
-                if self.is_unevidenced_cross_file_member_pick(to_id, unresolved, &caller, context) {
-                    return None;
-                }
-                self.accept_unwitnessed_pick(from_id, to_id, unresolved)
+                self.resolve_typed_receiver_global(from_id, from_kind, unresolved, &caller, context)
             }
             ResolveResult::Ambiguous(candidates) => {
-                let to_id = self.disambiguate(&candidates, unresolved, &caller, context, false)?;
-                self.accept_unwitnessed_pick(from_id, to_id, unresolved)
+                if let Some(to_id) =
+                    self.disambiguate(&candidates, unresolved, &caller, context, false)
+                {
+                    return self.accept_unwitnessed_pick(from_id, to_id, unresolved);
+                }
+                self.resolve_typed_receiver_global(from_id, from_kind, unresolved, &caller, context)
             }
             ResolveResult::NotFound => {
                 self.resolve_typed_receiver_global(from_id, from_kind, unresolved, &caller, context)
@@ -949,6 +968,14 @@ impl ResolveStage {
                     parent_file,
                 )
             })
+    }
+
+    /// A row of any kind whose emitted metadata names no receiver.
+    fn is_receiver_less(unresolved: &UnresolvedRelationship) -> bool {
+        unresolved
+            .metadata
+            .as_ref()
+            .is_none_or(|m| m.receiver.is_none())
     }
 
     /// A Calls row with no receiver metadata and no static flag.
@@ -1637,15 +1664,31 @@ impl ResolveStage {
             return Some(local_matches[0]);
         }
 
+        // Exactly one import-witnessed candidate is identity; two or more
+        // import-matched copies leave first-pick as the only tiebreak,
+        // which is candidate order, not evidence - fail closed (D3).
         if imported_matches.len() == 1 {
             return Some(imported_matches[0]);
         }
-        if !imported_matches.is_empty() {
-            return Some(imported_matches[0]);
+        if imported_matches.len() > 1 {
+            return None;
         }
 
         if language_matches.len() == 1 {
-            return Some(language_matches[0]);
+            // A survivor pruned to one by the kind-compat filter carries
+            // the same evidence class the member gates reject: language
+            // identity plus candidate count. Receiver-typed rows exited at
+            // the instance filter and imported rows fill the bucket above,
+            // so the shared Found-arm predicate decides. No static
+            // exemption here: a class-evidenced static exits at the
+            // pre-bucket receiver filter (exactly-one) or arrives with
+            // multiple class-matched copies for the same-module arm below;
+            // a static reaching this arm alone is class-mismatched.
+            let survivor = language_matches[0];
+            if self.is_unevidenced_cross_file_member_pick(survivor, unresolved, caller, context) {
+                return None;
+            }
+            return Some(survivor);
         }
         if !language_matches.is_empty() {
             // Multiple same-language candidates with no local, import, or
@@ -2657,6 +2700,7 @@ mod tests {
             );
             context.imports = vec![Import {
                 path: "app::util::helper".to_string(),
+                name: None,
                 alias: None,
                 file_id: FileId::new(1).unwrap(),
                 is_glob: false,

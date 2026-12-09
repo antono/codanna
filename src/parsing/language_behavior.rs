@@ -59,8 +59,9 @@
 
 use crate::parsing::paths::{strip_extension, strip_source_root};
 use crate::parsing::resolution::{
-    GenericInheritanceResolver, GenericResolutionContext, ImportBinding, ImportOrigin,
-    InheritanceResolver, PipelineSymbolCache, ResolutionScope, ScopeLevel,
+    FilePresence, GenericInheritanceResolver, GenericResolutionContext, ImportBinding,
+    ImportOrigin, InheritanceResolver, PipelineSymbolCache, RelativeImportLookup, ResolutionScope,
+    ScopeLevel,
 };
 use crate::relationship::RelationKind;
 use crate::{FileId, Symbol, SymbolId, SymbolKind, Visibility};
@@ -235,20 +236,27 @@ pub trait LanguageBehavior: Send + Sync {
         // Step 1: Get relative path from workspace root
         let relative_path = file_path.strip_prefix(workspace_root).ok()?;
 
-        // Step 2: Strip source root directories (OS-agnostic)
+        // Step 2: Strip source root directories (component-wise)
         let path_without_src = strip_source_root(relative_path, self.source_roots());
 
-        // Step 3: Strip extension using passed extensions list
-        let path_str = path_without_src.to_str()?;
-        let path_without_ext = strip_extension(path_str, extensions);
-
-        // Step 4: Split into components using OS path separator
-        let components: Vec<&str> = path_without_ext
-            .split(std::path::MAIN_SEPARATOR)
-            .filter(|s| !s.is_empty())
-            .collect();
+        // Steps 3-4: segments via the OS path parser, extension
+        // stripped from the stem. Splitting path TEXT on a separator
+        // literal leaves foreign separators inside a segment.
+        let mut segments: Vec<String> = Vec::new();
+        for component in path_without_src.components() {
+            match component {
+                std::path::Component::Normal(seg) => {
+                    segments.push(seg.to_string_lossy().into_owned())
+                }
+                _ => return None,
+            }
+        }
+        if let Some(last) = segments.pop() {
+            segments.push(strip_extension(&last, extensions).to_string());
+        }
 
         // Step 5: Format using language-specific rules
+        let components: Vec<&str> = segments.iter().map(String::as_str).collect();
         self.format_path_as_module(&components)
     }
 
@@ -421,6 +429,82 @@ pub trait LanguageBehavior: Send + Sync {
         }
     }
 
+    /// Resolve a relative import specifier to a candidate symbol by FILE
+    /// identity.
+    ///
+    /// The language-agnostic arm for `./x` / `../y` specifiers: the
+    /// specifier resolves against the importing file's directory in the
+    /// path domain (`paths::resolve_relative_specifier`), and candidates
+    /// match on their stored file path, with extension and index-file
+    /// completion from the language's configured extensions. Module
+    /// strings cannot represent this navigation — a stem dot is
+    /// indistinguishable from a module separator — so the mechanism
+    /// never leaves the path domain. Exactly-one discipline: multiple
+    /// same-name matches across the accepted paths fail closed.
+    ///
+    /// Zero matches split by file rows: `NoIndexedFile` only when every
+    /// accepted path is absent from a complete cache, no indexed sibling
+    /// shares the resolved path's first-dot stem (extension substitution),
+    /// and no indexed file lies below it as a directory (a directory
+    /// index). A present file without the name, such a sibling or
+    /// directory, a cache that cannot prove absence, or a non-relative
+    /// specifier is `Unknown`. Configured redirection of relative
+    /// specifiers is the callers' boundary; they fall through to their
+    /// module-domain arms on `Unknown`.
+    fn resolve_relative_import(
+        &self,
+        cache: &dyn PipelineSymbolCache,
+        local_name: &str,
+        specifier: &str,
+        importing_file: &str,
+        extensions: &[&str],
+    ) -> RelativeImportLookup {
+        let Some(expected) =
+            crate::parsing::paths::resolve_relative_specifier(Path::new(importing_file), specifier)
+        else {
+            return RelativeImportLookup::Unknown;
+        };
+
+        let mut accepted: Vec<PathBuf> = vec![expected.clone()];
+        if let Some(name) = expected.file_name().and_then(|n| n.to_str()) {
+            for ext in extensions {
+                accepted.push(expected.with_file_name(format!("{name}.{ext}")));
+            }
+        }
+        for ext in extensions {
+            accepted.push(expected.join(format!("index.{ext}")));
+        }
+
+        let mut matched: Vec<SymbolId> = Vec::new();
+        for id in cache.lookup_candidates(local_name) {
+            if let Some(sym) = cache.get(id) {
+                let candidate = Path::new(&*sym.file_path);
+                if accepted.iter().any(|p| candidate == p.as_path()) {
+                    matched.push(id);
+                }
+            }
+        }
+        match matched.as_slice() {
+            [id] => RelativeImportLookup::Bound(*id),
+            [_, _, ..] => RelativeImportLookup::Unknown,
+            [] => {
+                let absent = accepted
+                    .iter()
+                    .map(|path| cache.file_presence(path))
+                    .chain([
+                        cache.sibling_stem_present(&expected),
+                        cache.directory_present(&expected),
+                    ])
+                    .all(|presence| presence == FilePresence::Absent);
+                if absent {
+                    RelativeImportLookup::NoIndexedFile
+                } else {
+                    RelativeImportLookup::Unknown
+                }
+            }
+        }
+    }
+
     /// Build resolution context for parallel pipeline (no Tantivy access).
     ///
     /// This method is used by the parallel indexing pipeline where all symbol
@@ -472,6 +556,7 @@ pub trait LanguageBehavior: Send + Sync {
                 crate::parsing::Import {
                     path: enhanced_path,
                     file_id: import.file_id,
+                    name: None,
                     alias: import.alias.clone(),
                     is_glob: import.is_glob,
                     is_type_only: import.is_type_only,
@@ -497,10 +582,13 @@ pub trait LanguageBehavior: Send + Sync {
                 imports,
             );
 
+            // Ambiguous stays unresolved: a bound import is identity-grade
+            // (receiver anchor, chain walk), and ids.first() is candidate
+            // order, not evidence.
             let resolved_symbol = match result {
                 crate::parsing::ResolveResult::Found(id) => Some(id),
-                crate::parsing::ResolveResult::Ambiguous(ids) => ids.first().copied(),
-                crate::parsing::ResolveResult::NotFound => None,
+                crate::parsing::ResolveResult::Ambiguous(_)
+                | crate::parsing::ResolveResult::NotFound => None,
             };
 
             // Determine origin (simplified without Tantivy access)

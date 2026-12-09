@@ -4,6 +4,7 @@
 //! Key design principle: Parse stage produces "raw" types without IDs,
 //! Collect stage assigns IDs and produces final types.
 
+use crate::parsing::resolution::FilePresence;
 use crate::parsing::{Import, LanguageId, PipelineSymbolCache, ResolveResult};
 use crate::relationship::RelationshipMetadata;
 use crate::symbol::ScopeContext;
@@ -72,6 +73,7 @@ impl RawSymbol {
 pub struct RawImport {
     pub path: String,
     pub alias: Option<String>,
+    pub name: Option<String>,
     pub is_glob: bool,
     pub is_type_only: bool,
 }
@@ -81,6 +83,7 @@ impl RawImport {
         Self {
             path: path.into(),
             alias: None,
+            name: None,
             is_glob: false,
             is_type_only: false,
         }
@@ -88,6 +91,11 @@ impl RawImport {
 
     pub fn with_alias(mut self, alias: impl Into<String>) -> Self {
         self.alias = Some(alias.into());
+        self
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -107,6 +115,7 @@ impl RawImport {
             file_id,
             path: self.path,
             alias: self.alias,
+            name: self.name,
             is_glob: self.is_glob,
             is_type_only: self.is_type_only,
         }
@@ -454,6 +463,40 @@ pub struct SymbolLookupCache {
     /// Re-exported paths: "pkg.helper" -> the symbol defined at "pkg.a.helper"
     /// when pkg's namespace imports it. Populated by the Phase 2 pre-pass.
     module_aliases: dashmap::DashMap<Box<str>, crate::types::SymbolId>,
+    /// Every file row in the index, in the decoded path form symbols
+    /// carry. `Some` only for a cache built from the persisted index:
+    /// a walk-scoped cache sees its own run's files and cannot prove a
+    /// path absent.
+    indexed_files: Option<IndexedFileView>,
+}
+
+/// Every file row in the index, projected three ways for the negative
+/// evidence a dangling relative import needs: the paths themselves, the
+/// `(directory, first-dot stem)` pairs extension-substituted siblings
+/// share, and every ancestor directory.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct IndexedFileView {
+    paths: std::collections::HashSet<PathBuf>,
+    stems: std::collections::HashSet<(PathBuf, String)>,
+    dirs: std::collections::HashSet<PathBuf>,
+}
+
+impl IndexedFileView {
+    fn from_paths(files: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut view = Self::default();
+        for path in files {
+            if let Some(stem) = crate::parsing::paths::dir_and_first_dot_stem(&path) {
+                view.stems.insert(stem);
+            }
+            for dir in path.ancestors().skip(1) {
+                if !dir.as_os_str().is_empty() {
+                    view.dirs.insert(dir.to_path_buf());
+                }
+            }
+            view.paths.insert(path);
+        }
+        view
+    }
 }
 
 impl Default for SymbolLookupCache {
@@ -470,6 +513,7 @@ impl SymbolLookupCache {
             by_name: dashmap::DashMap::new(),
             by_file_id: dashmap::DashMap::new(),
             module_aliases: dashmap::DashMap::new(),
+            indexed_files: None,
         }
     }
 
@@ -480,7 +524,22 @@ impl SymbolLookupCache {
             by_name: dashmap::DashMap::with_capacity(symbols / 10), // Fewer unique names
             by_file_id: dashmap::DashMap::with_capacity(symbols / 50), // ~50 symbols/file avg
             module_aliases: dashmap::DashMap::new(),
+            indexed_files: None,
         }
+    }
+
+    /// Create an empty cache that knows the complete set of indexed file
+    /// paths, so the presence queries can answer `Absent`.
+    pub fn with_indexed_files(files: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut cache = Self::new();
+        cache.indexed_files = Some(IndexedFileView::from_paths(files));
+        cache
+    }
+
+    /// The complete file view, when this cache was built from the index.
+    #[cfg(test)]
+    pub(crate) fn indexed_files(&self) -> Option<&IndexedFileView> {
+        self.indexed_files.as_ref()
     }
 
     /// Insert a symbol into the cache.
@@ -867,6 +926,32 @@ impl PipelineSymbolCache for SymbolLookupCache {
     fn lookup_candidates(&self, name: &str) -> Vec<SymbolId> {
         SymbolLookupCache::lookup_candidates(self, name)
     }
+
+    fn file_presence(&self, path: &std::path::Path) -> FilePresence {
+        match &self.indexed_files {
+            None => FilePresence::Unknown,
+            Some(view) if view.paths.contains(path) => FilePresence::Present,
+            Some(_) => FilePresence::Absent,
+        }
+    }
+
+    fn sibling_stem_present(&self, path: &std::path::Path) -> FilePresence {
+        let Some(view) = &self.indexed_files else {
+            return FilePresence::Unknown;
+        };
+        match crate::parsing::paths::dir_and_first_dot_stem(path) {
+            Some(stem) if view.stems.contains(&stem) => FilePresence::Present,
+            _ => FilePresence::Absent,
+        }
+    }
+
+    fn directory_present(&self, path: &std::path::Path) -> FilePresence {
+        match &self.indexed_files {
+            None => FilePresence::Unknown,
+            Some(view) if view.dirs.contains(path) => FilePresence::Present,
+            Some(_) => FilePresence::Absent,
+        }
+    }
 }
 
 impl SymbolLookupCache {
@@ -879,13 +964,30 @@ impl SymbolLookupCache {
     /// For bulk indexing, prefer building the cache during INDEX stage.
     pub fn from_index(index: &crate::storage::DocumentIndex) -> PipelineResult<Self> {
         // Get total count to pre-allocate
-        let count = index.document_count().unwrap_or(0) as usize;
-        let cache = Self::with_capacity(count);
+        let count = index
+            .count_symbols()
+            .map_err(|e| PipelineError::Index(crate::IndexError::Storage(e)))?;
+        let mut cache = Self::with_capacity(count);
 
-        // Load all symbols from Tantivy
-        // Use a large limit to get all symbols
+        // File rows decode through the same portable-path boundary as the
+        // symbols they are compared against. The visitor is uncapped, so
+        // the view is complete at every index size.
+        let mut files: Vec<PathBuf> = Vec::new();
+        index.for_each_file_path(|stored| -> Result<(), PipelineError> {
+            files.push(match index.to_portable_file_path(&stored) {
+                Some(portable) => PathBuf::from(portable),
+                None => PathBuf::from(stored),
+            });
+            Ok(())
+        })?;
+        cache.indexed_files = Some(IndexedFileView::from_paths(files));
+
+        if count == 0 {
+            return Ok(cache);
+        }
+
         let symbols = index
-            .get_all_symbols(1_000_000)
+            .get_all_symbols(count)
             .map_err(|e| PipelineError::Index(crate::IndexError::Storage(e)))?;
 
         for symbol in symbols {
@@ -917,33 +1019,44 @@ impl SymbolLookupCache {
             .or_else(|| path.rsplit_once('/'))
             .map(|(q, _)| q);
 
-        // Look up candidates and filter by module path + language
-        let candidates = self.lookup_candidates(name);
-        for id in candidates {
+        // Collect matches in two tiers: structural-exact (module path equals
+        // the qualifier, or the full path for module symbols imported by
+        // name) outranks segment-suffix. Within a tier, exactly one survivor
+        // is identity; more than one is candidate order, which follows file
+        // processing, not evidence - fail closed.
+        let mut exact: Vec<SymbolId> = Vec::new();
+        let mut suffix: Vec<SymbolId> = Vec::new();
+        for id in self.lookup_candidates(name) {
             if let Some(sym) = self.by_id.get(&id) {
                 if sym.language_id.as_ref() == Some(&language_id) {
-                    // Module path matches at segment boundaries: against the
-                    // qualifier for symbols inside a module, against the full
-                    // path for module symbols imported by name.
                     if let Some(ref module_path) = sym.module_path {
-                        if segment_suffix_match(module_path, path)
+                        let module_path: &str = module_path;
+                        if module_path == path || qualifier == Some(module_path) {
+                            exact.push(id);
+                        } else if segment_suffix_match(module_path, path)
                             || qualifier.is_some_and(|q| segment_suffix_match(module_path, q))
                         {
-                            return Some(id);
+                            suffix.push(id);
                         }
                     }
                 }
             }
         }
-        None
+        match (exact.as_slice(), suffix.as_slice()) {
+            ([id], _) => Some(*id),
+            ([], [id]) => Some(*id),
+            _ => None,
+        }
     }
 }
 
 /// True when the two paths are equal, or the shorter is a suffix of the
 /// longer starting at a segment boundary (`::`, `.`, or `/`). Replaces
 /// bidirectional substring contains, which admitted mid-segment matches
-/// (`util` vs `xutil`) and mid-path infixes.
-fn segment_suffix_match(a: &str, b: &str) -> bool {
+/// (`util` vs `xutil`) and mid-path infixes. Shared with the
+/// resolution-context builders so every import-binding surface applies
+/// one boundary predicate.
+pub(crate) fn segment_suffix_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -1084,22 +1197,30 @@ pub struct DiscoverResult {
     pub modified_files: Vec<PathBuf>,
     /// Files that exist in the index but not on disk.
     pub deleted_files: Vec<PathBuf>,
+    /// Relocated files as `(old_path, new_path)`: a deleted and a new path
+    /// whose exact content hash matched one-to-one. The old path's inbound
+    /// edges are captured and rebound against the new path instead of dying
+    /// with genuine-deletion semantics.
+    pub renamed_files: Vec<(PathBuf, PathBuf)>,
 }
 
 impl DiscoverResult {
     /// Total number of files that need processing.
     pub fn files_to_process(&self) -> usize {
-        self.new_files.len() + self.modified_files.len()
+        self.new_files.len() + self.modified_files.len() + self.renamed_files.len()
     }
 
     /// Total number of files that need cleanup.
     pub fn files_to_cleanup(&self) -> usize {
-        self.deleted_files.len() + self.modified_files.len()
+        self.deleted_files.len() + self.modified_files.len() + self.renamed_files.len()
     }
 
     /// Check if there's any work to do.
     pub fn is_empty(&self) -> bool {
-        self.new_files.is_empty() && self.modified_files.is_empty() && self.deleted_files.is_empty()
+        self.new_files.is_empty()
+            && self.modified_files.is_empty()
+            && self.deleted_files.is_empty()
+            && self.renamed_files.is_empty()
     }
 }
 
@@ -1148,13 +1269,13 @@ pub struct Phase1Options {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
-    #[error("Failed to read file {path}: {source}")]
+    #[error("Failed to read file {}: {source}", crate::parsing::paths::render_absolute_path(.path).display())]
     FileRead {
         path: PathBuf,
         source: std::io::Error,
     },
 
-    #[error("Failed to parse file {path}: {reason}")]
+    #[error("Failed to parse file {}: {reason}", crate::parsing::paths::render_absolute_path(.path).display())]
     Parse { path: PathBuf, reason: String },
 
     /// Parser could not be constructed for a language (configuration
@@ -1166,7 +1287,7 @@ pub enum PipelineError {
         reason: String,
     },
 
-    #[error("Unsupported file type: {path}")]
+    #[error("Unsupported file type: {}", crate::parsing::paths::render_absolute_path(.path).display())]
     UnsupportedFileType { path: PathBuf },
 
     #[error("Channel send error: {0}")]
@@ -1181,6 +1302,14 @@ pub enum PipelineError {
     /// [PIPELINE API] Uses storage::StorageError with proper `#[from]` conversion.
     #[error("Storage error: {0}")]
     Storage(#[from] crate::storage::StorageError),
+
+    /// Phase 2 could not start its first batch, so no relationship was
+    /// committed. The caller's `PendingResolution` is intact and the call
+    /// may be repeated once the writer is free.
+    #[error("index writer unavailable, nothing written: {source}")]
+    WriterUnavailable {
+        source: crate::storage::StorageError,
+    },
 }
 
 /// Result type for pipeline operations.
@@ -1265,6 +1394,7 @@ mod tests {
         batch2.imports.push(Import {
             file_id: FileId::new(1).unwrap(),
             path: "test".to_string(),
+            name: None,
             alias: None,
             is_glob: false,
             is_type_only: false,
@@ -1291,6 +1421,7 @@ mod tests {
         Import {
             file_id: FileId::new(1).unwrap(),
             path: path.to_string(),
+            name: None,
             alias: alias.map(String::from),
             is_glob: false,
             is_type_only: false,
@@ -1457,6 +1588,57 @@ mod tests {
         );
     }
 
+    fn rust_symbol_in_file(id: u32, file: u32, name: &str, module_path: &str) -> Symbol {
+        let mut sym = rust_symbol(id, name, module_path);
+        sym.file_id = FileId::new(file).unwrap();
+        sym
+    }
+
+    #[test]
+    fn find_by_import_path_prefers_structural_exact_over_suffix() {
+        let rust = LanguageId::new("rust");
+
+        // Vendored twin sorts first in insertion order; the structurally
+        // exact copy must still win (the avendor probe: first-pick bound
+        // the wrong copy by file-processing order).
+        let cache = SymbolLookupCache::new();
+        cache.insert(rust_symbol_in_file(1, 1, "Foo", "avendor::lib::foo"));
+        cache.insert(rust_symbol_in_file(2, 2, "Foo", "lib::foo"));
+        assert_eq!(
+            cache.find_by_import_path("lib::foo::Foo", rust),
+            Some(SymbolId::new(2).unwrap()),
+            "exact qualifier match must beat an earlier-inserted suffix match"
+        );
+    }
+
+    #[test]
+    fn find_by_import_path_fails_closed_on_suffix_ambiguity() {
+        let rust = LanguageId::new("rust");
+
+        // Two suffix-only matches, no structural exact: iteration order is
+        // the only tiebreak left, and that is not identity evidence.
+        let cache = SymbolLookupCache::new();
+        cache.insert(rust_symbol_in_file(1, 1, "Foo", "avendor::lib::foo"));
+        cache.insert(rust_symbol_in_file(2, 2, "Foo", "bvendor::lib::foo"));
+        assert_eq!(
+            cache.find_by_import_path("lib::foo::Foo", rust),
+            None,
+            "suffix-ambiguous candidates must fail closed, not first-pick"
+        );
+    }
+
+    #[test]
+    fn find_by_import_path_fails_closed_on_exact_twins() {
+        let rust = LanguageId::new("rust");
+
+        // Two symbols share the exact module path: exactly-one applies to
+        // the exact tier too.
+        let cache = SymbolLookupCache::new();
+        cache.insert(rust_symbol_in_file(1, 1, "Foo", "lib::foo"));
+        cache.insert(rust_symbol_in_file(2, 2, "Foo", "lib::foo"));
+        assert_eq!(cache.find_by_import_path("lib::foo::Foo", rust), None);
+    }
+
     #[test]
     fn symbols_in_file_returns_identity_order() {
         let mk = |id: u32, line: u32| {
@@ -1502,5 +1684,121 @@ mod tests {
         assert!(!segment_suffix_match("xutil", "util"));
         assert!(!segment_suffix_match("myapp.core", "app.core"));
         assert!(!segment_suffix_match("app.core.util", "app.core"));
+    }
+
+    fn index_with_generated_symbols(
+        count: u32,
+    ) -> (tempfile::TempDir, crate::storage::DocumentIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        let index =
+            crate::storage::DocumentIndex::new(dir.path(), &crate::config::Settings::default())
+                .unwrap();
+        index.start_batch().unwrap();
+        for id in 1..=count {
+            let symbol = Symbol::new(
+                SymbolId::new(id).unwrap(),
+                "generated",
+                SymbolKind::Function,
+                FileId::new(1).unwrap(),
+                Range::new(id, 0, id, 1),
+            );
+            index.add_document(&symbol, "generated.rs").unwrap();
+        }
+        index.commit_batch().unwrap();
+        (dir, index)
+    }
+
+    fn assert_cache_holds_every_generated_symbol(count: u32) {
+        let (_dir, index) = index_with_generated_symbols(count);
+        let cache = SymbolLookupCache::from_index(&index).unwrap();
+        assert_eq!(cache.len(), count as usize);
+        for id in 1..=count {
+            assert!(cache.get_ref(SymbolId::new(id).unwrap()).is_some());
+        }
+    }
+
+    // Locks the zero-count early return: tantivy's `TopDocs::with_limit(0)`
+    // panics, so an empty index must not reach the load.
+    #[test]
+    fn cache_from_an_empty_index_is_empty() {
+        assert_cache_holds_every_generated_symbol(0);
+    }
+
+    // Preservation coverage below the former cap: passes with a fixed
+    // one-million limit and with the count-sized load alike.
+    #[test]
+    fn cache_contains_every_persisted_symbol() {
+        assert_cache_holds_every_generated_symbol(7);
+    }
+
+    #[test]
+    #[ignore = "writes one million synthetic symbols; run explicitly for the former cache limit"]
+    fn cache_exceeds_one_million_symbols() {
+        assert_cache_holds_every_generated_symbol(1_000_001);
+    }
+
+    // Count and load agree on the symbol filter across symbol, relationship,
+    // file-registration, and import documents, and after one file's
+    // documents are removed. Preservation coverage: it passes below one
+    // million symbols with a fixed limit too; it does not lock the cap.
+    #[test]
+    fn cache_matches_count_symbols_across_doc_types_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let index =
+            crate::storage::DocumentIndex::new(dir.path(), &crate::config::Settings::default())
+                .unwrap();
+        index.start_batch().unwrap();
+        let mut live = std::collections::HashSet::new();
+        for (file, file_id, ids, kept) in [
+            ("kept.rs", FileId::new(1).unwrap(), 1..=3u32, true),
+            ("dropped.rs", FileId::new(2).unwrap(), 4..=6u32, false),
+        ] {
+            for id in ids {
+                let symbol = Symbol::new(
+                    SymbolId::new(id).unwrap(),
+                    "generated",
+                    SymbolKind::Function,
+                    file_id,
+                    Range::new(id, 0, id, 1),
+                );
+                index.add_document(&symbol, file).unwrap();
+                if kept {
+                    live.insert(symbol.id);
+                }
+            }
+            index
+                .store_file_registration(&FileRegistration {
+                    path: PathBuf::from(file),
+                    file_id,
+                    content_hash: "hash".to_string(),
+                    language_id: LanguageId::new("rust"),
+                    timestamp: 0,
+                    mtime: 0,
+                })
+                .unwrap();
+            index
+                .store_import(&Import {
+                    path: "std::fmt".to_string(),
+                    name: None,
+                    alias: None,
+                    file_id,
+                    is_glob: false,
+                    is_type_only: false,
+                })
+                .unwrap();
+        }
+        let rel = crate::Relationship::new(RelationKind::Calls);
+        index
+            .store_relationship(SymbolId::new(1).unwrap(), SymbolId::new(2).unwrap(), &rel)
+            .unwrap();
+        index.remove_file_documents("dropped.rs").unwrap();
+        index.commit_batch().unwrap();
+
+        let cache = SymbolLookupCache::from_index(&index).unwrap();
+        assert_eq!(cache.len(), index.count_symbols().unwrap());
+        assert_eq!(cache.len(), live.len());
+        for id in &live {
+            assert!(cache.get_ref(*id).is_some(), "{id:?}");
+        }
     }
 }

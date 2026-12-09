@@ -103,10 +103,6 @@ pub struct IndexingConfig {
     #[serde(default = "default_max_retry_attempts")]
     pub max_retry_attempts: u32,
 
-    /// Patterns to ignore during indexing
-    #[serde(default)]
-    pub ignore_patterns: Vec<String>,
-
     /// List of directories to index
     /// This list is managed by the add-dir and remove-dir commands
     #[serde(default)]
@@ -211,7 +207,12 @@ pub struct SemanticSearchConfig {
     #[serde(default = "default_similarity_threshold")]
     pub threshold: f32,
 
-    /// Number of parallel embedding model instances
+    /// Number of local embedding model instances and the size of the
+    /// process-wide ONNX Runtime thread pool they share, so about `2N-1`
+    /// threads are busy at peak (`N-1` pool threads plus the `N` workers
+    /// calling into it). Clamped to `1..=available_parallelism`. Fixed at
+    /// the first embedding in a process; a reload under `serve --watch`
+    /// takes effect after a restart.
     #[serde(default = "default_embedding_threads")]
     pub embedding_threads: usize,
 
@@ -352,12 +353,6 @@ impl Default for IndexingConfig {
             parallelism: default_parallelism(),
             tantivy_heap_mb: default_tantivy_heap_mb(),
             max_retry_attempts: default_max_retry_attempts(),
-            ignore_patterns: vec![
-                "target/**".to_string(),
-                "node_modules/**".to_string(),
-                ".git/**".to_string(),
-                "*.generated.*".to_string(),
-            ],
             indexed_paths: Vec::new(),
             batch_size: default_batch_size(),
             batches_per_commit: default_batches_per_commit(),
@@ -424,9 +419,11 @@ impl Settings {
     /// Create settings specifically for init_config_file
     /// This populates all dynamic fields based on the current environment
     pub fn for_init() -> Result<Self, Box<dyn std::error::Error>> {
-        // Create settings with project-specific values in one initialization
+        // getcwd resolves symlinks on unix but not necessarily elsewhere;
+        // the recorded root must be canonical (see normalize_loaded).
+        let cwd = std::env::current_dir()?;
         let settings = Self {
-            workspace_root: Some(std::env::current_dir()?),
+            workspace_root: Some(cwd.canonicalize().unwrap_or(cwd)),
             // All other fields use defaults (including registry languages)
             ..Self::default()
         };
@@ -463,9 +460,20 @@ impl Settings {
                 if settings.workspace_root.is_none() {
                     settings.workspace_root = Self::workspace_root();
                 }
-                settings.sync_indexed_path_cache();
-                settings
+                settings.normalize_loaded()
             })
+    }
+
+    /// Recorded paths are compared (`starts_with` / `strip_prefix`) against
+    /// canonicalized file paths downstream; a symlink component in a recorded
+    /// path silently kills those comparisons. Canonicalize at the load
+    /// boundary; nonexistent paths stay verbatim.
+    fn normalize_loaded(mut self) -> Self {
+        if let Some(root) = self.workspace_root.take() {
+            self.workspace_root = Some(root.canonicalize().unwrap_or(root));
+        }
+        self.sync_indexed_path_cache();
+        self
     }
 
     /// Find the workspace root by looking for .codanna directory
@@ -538,10 +546,7 @@ impl Settings {
             .merge(Toml::file(path))
             .merge(Env::prefixed("CI_").split("_"))
             .extract()
-            .map(|mut settings: Settings| {
-                settings.sync_indexed_path_cache();
-                settings
-            })
+            .map(Settings::normalize_loaded)
             .map_err(Box::new)
     }
 
@@ -615,6 +620,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("settings.toml");
 
+        // ignore_patterns and include_tests are stale keys (the former
+        // was removed as a dead knob); loading must tolerate them.
         let toml_content = r#"
 version = 2
 
@@ -635,11 +642,85 @@ enabled = false
         let settings = Settings::load_from(&config_path).unwrap();
         assert_eq!(settings.version, 2);
         assert_eq!(settings.indexing.parallelism, 4);
-        assert_eq!(settings.indexing.ignore_patterns, vec!["custom/**"]);
-        // Default ignore patterns should be replaced by custom ones
-        assert_eq!(settings.indexing.ignore_patterns.len(), 1);
         assert_eq!(settings.mcp.max_context_size, 200000);
         assert!(!settings.languages["rust"].enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_canonicalizes_symlinked_workspace_root() {
+        let temp_dir = TempDir::new().unwrap();
+        let real = temp_dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let config_path = temp_dir.path().join("settings.toml");
+        fs::write(
+            &config_path,
+            format!("workspace_root = \"{}\"\n", link.display()),
+        )
+        .unwrap();
+
+        let settings = Settings::load_from(&config_path).unwrap();
+        assert_eq!(
+            settings.workspace_root,
+            Some(real.canonicalize().unwrap()),
+            "recorded root carrying a symlink component must load canonicalized"
+        );
+    }
+
+    #[test]
+    fn load_from_keeps_nonexistent_workspace_root_verbatim() {
+        let temp_dir = TempDir::new().unwrap();
+        let gone = temp_dir.path().join("no-such-dir");
+
+        let config_path = temp_dir.path().join("settings.toml");
+        // Serialize instead of hand-formatting: a raw Windows path in a TOML
+        // basic string parses `\U` as a unicode escape and errors the load.
+        let mut table = toml::value::Table::new();
+        table.insert(
+            "workspace_root".into(),
+            toml::Value::String(gone.display().to_string()),
+        );
+        fs::write(
+            &config_path,
+            toml::to_string(&toml::Value::Table(table)).unwrap(),
+        )
+        .unwrap();
+
+        let settings = Settings::load_from(&config_path)
+            .expect("nonexistent recorded root must not error the load");
+        assert_eq!(settings.workspace_root, Some(gone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_canonicalizes_indexed_paths_cache_only() {
+        let temp_dir = TempDir::new().unwrap();
+        let real = temp_dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let config_path = temp_dir.path().join("settings.toml");
+        fs::write(
+            &config_path,
+            format!("[indexing]\nindexed_paths = [\"{}\"]\n", link.display()),
+        )
+        .unwrap();
+
+        let settings = Settings::load_from(&config_path).unwrap();
+        assert_eq!(
+            settings.indexed_paths_cache,
+            vec![real.canonicalize().unwrap()],
+            "comparison cache must hold canonical paths"
+        );
+        assert_eq!(
+            settings.indexing.indexed_paths,
+            vec![link],
+            "serialized list must round-trip the user's file verbatim"
+        );
     }
 
     #[test]
@@ -683,8 +764,6 @@ enabled = true
         // Default values should still be present
         assert_eq!(settings.version, 1);
         assert_eq!(settings.mcp.max_context_size, 100_000);
-        // Default ignore patterns should be present
-        assert!(!settings.indexing.ignore_patterns.is_empty());
     }
 
     #[test]
@@ -726,8 +805,6 @@ default = "info"
         assert_eq!(settings.mcp.max_context_size, 50000);
         // Env var overrides logging default
         assert_eq!(settings.logging.default, "debug");
-        // Default ignore patterns should be present
-        assert!(!settings.indexing.ignore_patterns.is_empty());
 
         // Clean up
         unsafe {

@@ -8,13 +8,42 @@ use codanna::indexing::pipeline::types::{CallerContext, SymbolLookupCache};
 use codanna::parsing::resolution::ProjectResolutionEnhancer;
 use codanna::parsing::typescript::resolution::TypeScriptProjectEnhancer;
 use codanna::parsing::{Import, LanguageId, ParserFactory, PipelineSymbolCache};
-use codanna::project_resolver::persist::ResolutionPersistence;
+use codanna::project_resolver::persist::{RESOLUTION_INDEX_VERSION, ResolutionPersistence};
 use codanna::project_resolver::provider::ProjectResolutionProvider;
 use codanna::project_resolver::providers::typescript::TypeScriptProvider;
 use codanna::types::{FileId, Range, SymbolId};
 use codanna::{Symbol, SymbolKind, Visibility};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Serialize the resolver-rules fixture instead of hand-formatting it:
+/// a native Windows path interpolated into a JSON string parses as
+/// invalid escape sequences and the load fails.
+fn resolution_rules_json(tsconfig: &Path, mapping_root: &Path) -> String {
+    let tsconfig_str = tsconfig.to_string_lossy().to_string();
+    let mut hashes = serde_json::Map::new();
+    hashes.insert(tsconfig_str.clone(), serde_json::json!("test"));
+    let mut mappings = serde_json::Map::new();
+    mappings.insert(
+        format!("{}/**/*.ts", mapping_root.display()),
+        serde_json::json!(tsconfig_str),
+    );
+    let mut rules = serde_json::Map::new();
+    rules.insert(
+        tsconfig_str,
+        serde_json::json!({
+            "baseUrl": ".",
+            "paths": {"@components/*": ["src/components/*"]}
+        }),
+    );
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": RESOLUTION_INDEX_VERSION,
+        "hashes": hashes,
+        "mappings": mappings,
+        "rules": rules,
+    }))
+    .expect("serialize resolution rules")
+}
 
 /// Test that PipelineSymbolCache multi-tier resolution works for local symbols.
 #[test]
@@ -136,6 +165,8 @@ fn test_path_alias_enhancement() {
         ]
         .into_iter()
         .collect(),
+
+        relative_specifiers_redirected: false,
     };
 
     let enhancer = TypeScriptProjectEnhancer::new(rules);
@@ -220,6 +251,7 @@ fn test_pipeline_cache_import_resolution() {
     let imports = vec![Import {
         file_id: test_file,
         path: "./components/Button".to_string(), // Enhanced path
+        name: None,
         alias: None,
         is_glob: false,
         is_type_only: false,
@@ -285,27 +317,7 @@ fn test_behavior_pipeline_cache_isolated() {
     fs::write(src_dir.join("Button.ts"), button_source).expect("Failed to write Button.ts");
 
     // Create resolution rules (what TypeScriptProvider would persist)
-    let tsconfig_path = temp_path
-        .join("tsconfig.json")
-        .to_string_lossy()
-        .to_string();
-    let resolution_rules = format!(
-        r#"{{
-        "version": "1.0",
-        "hashes": {{"{}": "test"}},
-        "mappings": {{"{}/**/*.ts": "{}"}},
-        "rules": {{
-            "{}": {{
-                "baseUrl": ".",
-                "paths": {{"@components/*": ["src/components/*"]}}
-            }}
-        }}
-    }}"#,
-        tsconfig_path,
-        temp_path.display(),
-        tsconfig_path,
-        tsconfig_path
-    );
+    let resolution_rules = resolution_rules_json(&temp_path.join("tsconfig.json"), temp_path);
     fs::write(
         codanna_dir.join("typescript_resolution.json"),
         resolution_rules,
@@ -356,6 +368,7 @@ fn test_behavior_pipeline_cache_isolated() {
     let imports = vec![Import {
         file_id: app_file,
         path: "@components/Button".to_string(),
+        name: None,
         alias: None,
         is_glob: false,
         is_type_only: false,
@@ -377,6 +390,119 @@ fn test_behavior_pipeline_cache_isolated() {
         resolved.is_some(),
         "Button should resolve via @components/Button path alias"
     );
+}
+
+/// Config-derived boundary: rules whose `relativeSpecifiersRedirected` is
+/// true withhold negative evidence, so a relative import with no indexed
+/// target keeps its pre-existing origin and scope state instead of
+/// `Dangling`; rules without the flag leave the evidence in force.
+#[test]
+fn test_redirecting_config_withholds_dangling_evidence() {
+    use codanna::parsing::javascript::JavaScriptBehavior;
+    use codanna::parsing::resolution::ImportOrigin;
+    use codanna::parsing::typescript::behavior::TypeScriptBehavior;
+    use codanna::parsing::{LanguageBehavior, PipelineSymbolCache};
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    let _cwd_guard = CWD_LOCK.lock().unwrap();
+
+    for redirected in [true, false] {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let temp_path = temp_dir.path().canonicalize().expect("canonical temp dir");
+        let resolvers = temp_path.join(".codanna/index/resolvers");
+        fs::create_dir_all(&resolvers).expect("create resolvers dir");
+        for (lang, config) in [
+            ("typescript", "tsconfig.json"),
+            ("javascript", "jsconfig.json"),
+        ] {
+            let config_path = temp_path.join(config);
+            fs::write(&config_path, "{}").expect("write config");
+            let config_str = config_path.to_string_lossy().to_string();
+            let rules = serde_json::json!({
+                "version": RESOLUTION_INDEX_VERSION,
+                "hashes": { config_str.clone(): "test" },
+                "mappings": { format!("{}/**/*", temp_path.display()): config_str.clone() },
+                "rules": { config_str: {
+                    "baseUrl": null,
+                    "paths": {},
+                    "relativeSpecifiersRedirected": redirected,
+                } },
+            });
+            fs::write(
+                resolvers.join(format!("{lang}_resolution.json")),
+                serde_json::to_string_pretty(&rules).expect("serialize rules"),
+            )
+            .expect("write rules");
+        }
+
+        let original_dir = env::current_dir().expect("cwd");
+        env::set_current_dir(&temp_path).expect("chdir to temp");
+        // The behaviors cache loaded rules per thread for one second; a
+        // fresh thread reads the files written above.
+        let outcome = std::thread::spawn(|| {
+            let mut out = Vec::new();
+            for (lang, ext, exts, behavior) in [
+                (
+                    "typescript",
+                    "ts",
+                    &["ts", "tsx", "mts", "cts"][..],
+                    Box::new(TypeScriptBehavior::new()) as Box<dyn LanguageBehavior>,
+                ),
+                (
+                    "javascript",
+                    "js",
+                    &["js", "jsx", "mjs", "cjs"][..],
+                    Box::new(JavaScriptBehavior::new()) as Box<dyn LanguageBehavior>,
+                ),
+            ] {
+                let caller_path = format!("src/caller.{ext}");
+                let cache = SymbolLookupCache::with_indexed_files([PathBuf::from(&caller_path)]);
+                let file_id = FileId::new(1).unwrap();
+                let mut caller = Symbol::new(
+                    SymbolId::new(1).unwrap(),
+                    "entry",
+                    SymbolKind::Function,
+                    file_id,
+                    Range::new(1, 0, 3, 1),
+                );
+                caller.file_path = caller_path.into();
+                caller.language_id = Some(LanguageId::new(lang));
+                caller.visibility = Visibility::Public;
+                cache.insert(caller);
+                let imports = vec![Import {
+                    path: "./dep".to_string(),
+                    file_id,
+                    name: None,
+                    alias: Some("f".to_string()),
+                    is_glob: false,
+                    is_type_only: false,
+                }];
+                let (scope, _) = behavior.build_resolution_context_with_pipeline_cache(
+                    file_id,
+                    &imports,
+                    &cache as &dyn PipelineSymbolCache,
+                    exts,
+                );
+                let binding = scope.import_binding("f").expect("binding registered");
+                out.push((lang, binding.origin, scope.resolve("f").is_some()));
+            }
+            out
+        })
+        .join();
+        env::set_current_dir(original_dir).expect("restore cwd");
+
+        for (lang, origin, installed) in outcome.expect("builder thread") {
+            if redirected {
+                assert_eq!(origin, ImportOrigin::External, "{lang}: redirected config");
+            } else {
+                assert_eq!(origin, ImportOrigin::Dangling, "{lang}: plain config");
+            }
+            assert!(!installed, "{lang}: nothing to install either way");
+        }
+    }
 }
 
 /// Out-of-tree regression: module_path_from_file must resolve when the
@@ -415,21 +541,7 @@ fn test_module_path_from_file_out_of_tree_absolute_mappings() {
 
     // What TypeScriptProvider persists for an absolute config_files entry:
     // absolute mapping globs keyed to the absolute tsconfig path.
-    let tsconfig_str = tsconfig_path.to_string_lossy();
-    let repo_str = repo.path().to_string_lossy();
-    let rules = format!(
-        r#"{{
-        "version": "1.0",
-        "hashes": {{"{tsconfig_str}": "test"}},
-        "mappings": {{"{repo_str}/**/*.ts": "{tsconfig_str}"}},
-        "rules": {{
-            "{tsconfig_str}": {{
-                "baseUrl": ".",
-                "paths": {{"@components/*": ["src/components/*"]}}
-            }}
-        }}
-    }}"#
-    );
+    let rules = resolution_rules_json(&tsconfig_path, repo.path());
     fs::write(resolvers_dir.join("typescript_resolution.json"), rules).expect("write rules");
 
     let original_dir = env::current_dir().expect("cwd");
