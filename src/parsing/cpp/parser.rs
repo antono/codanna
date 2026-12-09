@@ -96,6 +96,7 @@ impl CppParser {
                 let clean_path = path_text.trim_matches(|c| c == '"' || c == '<' || c == '>');
                 imports.push(Import {
                     path: clean_path.to_string(),
+                    name: None,
                     alias: None,
                     file_id,
                     is_glob: false,
@@ -106,7 +107,7 @@ impl CppParser {
 
         // Recursively process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::extract_imports_from_node(child, code, file_id, imports);
             }
         }
@@ -135,13 +136,13 @@ impl CppParser {
                     let mut method_name = String::new();
 
                     for i in 0..declarator.child_count() {
-                        if let Some(child) = declarator.child(i as u32) {
+                        if let Some(child) = declarator.child(i) {
                             if child.kind() == "qualified_identifier" {
                                 // This is a method implementation (Class::method)
                                 is_method = true;
                                 // Extract method name from qualified_identifier
                                 for j in 0..child.child_count() {
-                                    if let Some(id_node) = child.child(j as u32) {
+                                    if let Some(id_node) = child.child(j) {
                                         if id_node.kind() == "identifier" {
                                             method_name = code[id_node.byte_range()].to_string();
                                             break;
@@ -232,7 +233,7 @@ impl CppParser {
 
                     // Process children to extract methods
                     for i in 0..node.child_count() {
-                        if let Some(child) = node.child(i as u32) {
+                        if let Some(child) = node.child(i) {
                             self.extract_symbols_from_node(
                                 child,
                                 code,
@@ -316,12 +317,12 @@ impl CppParser {
                 // Check if this is a method declaration (has function_declarator child)
                 if self.context.current_class().is_some() {
                     for i in 0..node.child_count() {
-                        if let Some(child) = node.child(i as u32) {
+                        if let Some(child) = node.child(i) {
                             if child.kind() == "function_declarator" {
                                 // This is a method declaration
                                 // Look for field_identifier child
                                 for j in 0..child.child_count() {
-                                    if let Some(name_node) = child.child(j as u32) {
+                                    if let Some(name_node) = child.child(j) {
                                         if name_node.kind() == "field_identifier" {
                                             let method_name = &code[name_node.byte_range()];
                                             let symbol_id = counter.next_id();
@@ -364,7 +365,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 self.extract_symbols_from_node(child, code, file_id, symbols, counter, depth + 1);
             }
         }
@@ -398,13 +399,30 @@ impl CppParser {
             })
     }
 
+    /// A function_definition whose declarator names a qualified member
+    /// (`Type::method`) — the out-of-line member-definition form.
+    fn is_out_of_line_member_def(node: Node) -> bool {
+        node.child_by_field_name("declarator")
+            .filter(|d| d.kind() == "function_declarator")
+            .and_then(|d| d.child_by_field_name("declarator"))
+            .is_some_and(|inner| inner.kind() == "qualified_identifier")
+    }
+
     fn extract_calls_from_node<'a>(
         node: Node,
         code: &'a str,
         current_function: Option<&'a str>,
+        in_class: bool,
+        in_member_fn: bool,
         calls: &mut Vec<MethodCall>,
     ) {
         let function_context = Self::function_name_at_def(node, code).or(current_function);
+        let in_class = in_class || matches!(node.kind(), "class_specifier" | "struct_specifier");
+        let in_member_fn = if node.kind() == "function_definition" {
+            in_class || Self::is_out_of_line_member_def(node)
+        } else {
+            in_member_fn
+        };
 
         if node.kind() == "call_expression" {
             if let Some(function_node) = node.child_by_field_name("function") {
@@ -449,7 +467,16 @@ impl CppParser {
                     }
                     _ => {
                         let function_name = code[function_node.byte_range()].trim();
-                        calls.push(MethodCall::new(caller, function_name, range));
+                        let mut call = MethodCall::new(caller, function_name, range);
+                        // Unqualified call inside a member function is
+                        // implicit-this: C++ member lookup shadows free
+                        // functions, and the self-form path resolves through
+                        // the enclosing type. Free-function bodies stay
+                        // receiver-less.
+                        if in_member_fn {
+                            call = call.with_receiver("this");
+                        }
+                        calls.push(call);
                     }
                 }
             }
@@ -457,8 +484,15 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
-                Self::extract_calls_from_node(child, code, function_context, calls);
+            if let Some(child) = node.child(i) {
+                Self::extract_calls_from_node(
+                    child,
+                    code,
+                    function_context,
+                    in_class,
+                    in_member_fn,
+                    calls,
+                );
             }
         }
     }
@@ -494,7 +528,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_implementations_in_node(child, code, implementations);
             }
         }
@@ -513,7 +547,7 @@ impl CppParser {
 
                 // Look for base class specifiers
                 for i in 0..node.child_count() {
-                    if let Some(child) = node.child(i as u32) {
+                    if let Some(child) = node.child(i) {
                         if child.kind() == "base_class_clause" {
                             // Extract base class names
                             Self::extract_base_classes_in_node(child, code, derived_class, extends);
@@ -525,7 +559,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_extends_in_node(child, code, extends);
             }
         }
@@ -540,7 +574,7 @@ impl CppParser {
     ) {
         // Process children to find base class names
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 if child.kind() == "type_identifier" {
                     let base_class = &code[child.byte_range()];
                     let range = Range::new(
@@ -577,7 +611,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_uses_in_node(child, code, uses);
             }
         }
@@ -630,7 +664,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_defines_in_node(child, code, defines);
             }
         }
@@ -667,7 +701,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_variable_types_in_node(child, code, variable_types);
             }
         }
@@ -686,7 +720,7 @@ impl CppParser {
 
                 // Look for method definitions inside the class body
                 for i in 0..node.child_count() {
-                    if let Some(child) = node.child(i as u32) {
+                    if let Some(child) = node.child(i) {
                         if child.kind() == "field_declaration_list" {
                             Self::extract_methods_from_class_body(
                                 child,
@@ -702,7 +736,7 @@ impl CppParser {
 
         // Process children
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 Self::find_inherent_methods_in_node(child, code, inherent_methods);
             }
         }
@@ -716,7 +750,7 @@ impl CppParser {
         inherent_methods: &mut Vec<(String, String, Range)>,
     ) {
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 if child.kind() == "declaration" || child.kind() == "function_definition" {
                     // Look for method names
                     if let Some(declarator) = child.child_by_field_name("declarator") {
@@ -862,7 +896,7 @@ impl LanguageParser for CppParser {
         let root_node = tree.root_node();
         let mut calls = Vec::new();
 
-        Self::extract_calls_from_node(root_node, code, None, &mut calls);
+        Self::extract_calls_from_node(root_node, code, None, false, false, &mut calls);
 
         calls
     }
