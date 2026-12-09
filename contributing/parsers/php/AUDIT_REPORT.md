@@ -1,10 +1,10 @@
 # PHP Parser Coverage Report
 
-*Generated: 2026-03-15 18:41:01 UTC*
+*Generated: 2026-11-20 19:56:13 UTC*
 
 ## Summary
 - Key nodes: 21/21 (100%)
-- Symbol kinds extracted: 8
+- Symbol kinds extracted: 9
 
 > **Note:** Key nodes are symbol-producing constructs (classes, functions, traits).
 
@@ -30,9 +30,9 @@
 | attribute_list | 357 | ✅ implemented |
 | attribute_group | 356 | ✅ implemented |
 | attribute | 358 | ✅ implemented |
-| function_call_expression | 338 | ✅ implemented |
+| function_call_expression | 337 | ✅ implemented |
 | member_call_expression | 347 | ✅ implemented |
-| scoped_call_expression | 340 | ✅ implemented |
+| scoped_call_expression | 339 | ✅ implemented |
 
 ## Legend
 
