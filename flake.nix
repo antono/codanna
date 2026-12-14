@@ -42,7 +42,7 @@
             rust
             rust-analyzer
             openssl
-            # Must match ort crate pin in Cargo.toml (ort =2.0.0-rc.13 -> ONNX Runtime 1.23).
+            # Must satisfy the ort crate pin in Cargo.toml (ort =2.0.0-rc.15 with api-24 -> ONNX Runtime >= 1.24).
             # ABI mismatch causes silent runtime corruption. Verify after nixpkgs updates.
             onnxruntime
             pkg-config
@@ -56,7 +56,7 @@
           src = ./.;
           buildInputs = [
             pkgs.openssl
-            # Must match ort crate pin in Cargo.toml (ort =2.0.0-rc.13 -> ONNX Runtime 1.23).
+            # Must satisfy the ort crate pin in Cargo.toml (ort =2.0.0-rc.15 with api-24 -> ONNX Runtime >= 1.24).
             # ABI mismatch causes silent runtime corruption. Verify after nixpkgs updates.
             pkgs.onnxruntime
           ];
